@@ -14,6 +14,7 @@ tool can switch over without code changes.
 """
 from __future__ import annotations
 
+import http.client
 import os
 import time
 import urllib.error
@@ -32,6 +33,8 @@ try:
         _TITLE_SIMILARITY_THRESHOLD,
         _normalize_title,
         _similarity,
+        exact_normalized_title,
+        generic_title,
     )
     from contamination_signals import SemanticScholarUnavailable
 except ImportError:
@@ -41,6 +44,8 @@ except ImportError:
         _TITLE_SIMILARITY_THRESHOLD,
         _normalize_title,
         _similarity,
+        exact_normalized_title,
+        generic_title,
     )
     from scripts.contamination_signals import SemanticScholarUnavailable
 
@@ -149,7 +154,8 @@ class SemanticScholarClient:
                 return doi_result
             # DOI miss or DOI_MISMATCH: fall through to title search
             # per protocol §Vector 2 "neither DOI nor title" rule.
-        if title:
+        # Whitespace-only text is blank and must not start a title search (#1163).
+        if _normalize_title(title):
             return self._lookup_by_title(title, entry.get("year"))
         return {"matched": False, "paperId": None}
 
@@ -188,7 +194,21 @@ class SemanticScholarClient:
                 # URL is fixed-host HTTPS after _require_api_url().
                 with urllib.request.urlopen(req, timeout=30) as resp:  # nosec B310
                     import json
-                    return json.loads(resp.read().decode("utf-8"))
+                    body = resp.read()
+                    # A garbled 200 body is S2 degradation, not a crash and not
+                    # a network outage, so it does not latch (#1184 items 2-3).
+                    try:
+                        data = json.loads(body.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+                        raise SemanticScholarUnavailable(
+                            f"S2 API response parse failed: {e}"
+                        ) from e
+                    if not isinstance(data, dict) or not data:
+                        kind = "an empty JSON object" if data == {} else f"a JSON {type(data).__name__}"
+                        raise SemanticScholarUnavailable(
+                            f"S2 API response is {kind}, not a usable object"
+                        )
+                    return data
             except urllib.error.HTTPError as e:
                 if e.code == 404:
                     return {}
@@ -216,7 +236,7 @@ class SemanticScholarClient:
                 # batch on network error.
                 self._latched_unavailable = True
                 raise SemanticScholarUnavailable(f"S2 API network error: {e}") from e
-            except (OSError, TimeoutError) as e:
+            except (OSError, http.client.HTTPException) as e:
                 # Response-body read timeouts (socket.timeout subclasses
                 # OSError; TimeoutError is the 3.10+ alias) and other
                 # transient I/O failures during resp.read() must be
@@ -233,7 +253,7 @@ class SemanticScholarClient:
                 # entry × N entries.
                 self._latched_unavailable = True
                 raise SemanticScholarUnavailable(
-                    f"S2 API I/O failure during response read: {e}"
+                    f"S2 API I/O failure during request: {e}"
                 ) from e
         raise SemanticScholarUnavailable(f"S2 API exhausted {_MAX_RETRIES} retries")
 
@@ -241,26 +261,65 @@ class SemanticScholarClient:
         data = self._request(
             f"/paper/DOI:{urllib.parse.quote(doi, safe='')}?fields={_FIELDS}"
         )
-        if not data or not data.get("paperId"):
+        if not data:  # 404 -> empty dict from _request
+            return {"matched": False, "paperId": None}
+        # A 200 without a paperId field, such as {"error": "..."}, is not a
+        # paper record (#1184 item 19). A null or empty paperId is a miss.
+        if "paperId" not in data:
+            raise SemanticScholarUnavailable("S2 API DOI response has no paperId field")
+        if not data.get("paperId"):
             return {"matched": False, "paperId": None}
         # Per protocol: cross-check title; DOI_MISMATCH counts as no-match
         # for this binary signal.
         returned_title = data.get("title") or ""
+        # A blank title on either side was not cross-checked. Two empty
+        # strings score 1.0, so require text before scoring (#1163).
+        if not _normalize_title(expected_title) or not _normalize_title(returned_title):
+            return {"matched": False, "paperId": None}
         if _similarity(expected_title, returned_title) < _TITLE_SIMILARITY_THRESHOLD:
             return {"matched": False, "paperId": None}
         return {"matched": True, "paperId": data["paperId"]}
 
     def _lookup_by_title(self, title: str, year: int | None) -> dict[str, Any]:
+        """Title search under the #431 exact-title-or-bust gate.
+
+        A candidate matches iff it clears the 0.70 ratio AND is an exact
+        normalized title match (§0.12.1); the candidate dict must be inspected
+        for its title here (the pre-#431 version discarded it, keeping only
+        paperId, so it could not apply the exact gate). A non-exact high-ratio
+        title is never promoted on year alone. On the title-fallback path no ID
+        corroborates, so an exact-but-generic title (§0.12.2) is not promoted.
+        A no-exact loop returns no match → the resolver reduces the title-keyed
+        miss to `unresolvable` (never a false `matched`)."""
+        if generic_title(title):
+            return {"matched": False, "paperId": None}
         path = (
             f"/paper/search?query={urllib.parse.quote(title)}"
             f"&limit=5&fields={_FIELDS}"
         )
         data = self._request(path)
-        candidates = data.get("data") or []
+        # A response without data is still read as no hits. A data value that
+        # is not a list of objects is not a result list (#1184 item 20).
+        candidates = data.get("data")
+        if candidates is None:
+            candidates = []
+        elif not (
+            isinstance(candidates, list)
+            and all(isinstance(cand, dict) for cand in candidates)
+        ):
+            raise SemanticScholarUnavailable("S2 API search data is not a list of objects")
         best: tuple[float, dict[str, Any]] | None = None
         for cand in candidates:
-            sim = _similarity(title, cand.get("title") or "")
+            # A hit with no paperId cannot match, and must not keep a tie
+            # ahead of a later hit that has one (#1171). Same eligibility
+            # check as _lookup_by_doi.
+            if not cand.get("paperId"):
+                continue
+            cand_title = cand.get("title") or ""
+            sim = _similarity(title, cand_title)
             if sim < _TITLE_SIMILARITY_THRESHOLD:
+                continue
+            if not exact_normalized_title(title, cand_title):
                 continue
             # Per protocol: prefer matching year when multiple ≥0.70 results.
             year_match = year is not None and cand.get("year") == year

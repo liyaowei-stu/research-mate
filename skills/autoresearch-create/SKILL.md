@@ -5,41 +5,40 @@ description: Set up and run an autonomous experiment loop for any optimization t
 
 # Autoresearch
 
-Autonomous experiment loop: try ideas, keep what works, discard what doesn't, never stop.
+Pi-native autonomous experiment loop: try ideas, keep what improves your metric(s) (or advances the Pareto frontier), learn from what doesn't, never stop.
 
 ## Tools
 
-- **`init_experiment`** — configure session (name, metric, unit, direction). Call again to re-initialize with a new baseline when the optimization target changes.
-- **`run_experiment`** — runs command, times it, captures output.
-- **`log_experiment`** — records result. `keep` auto-commits. `discard`/`crash`/`checks_failed` auto-reverts code changes (autoresearch files preserved). Always include secondary `metrics` dict. Dashboard: ctrl+shift+t.
+- **`experiment_set`** — configure the session with a single metric (`name`, `metric_name`, `metric_unit`, `direction`) **or** 2+ co-equal Pareto `objectives` (`[{ name, unit?, direction, min_delta_percent? }]`). Persists config into Pi's session tree, auto-excludes `.auto/` via `.git/info/exclude`, and writes a gitignored `.auto/log.jsonl` mirror. Call again only if the optimization target changes.
+- **`experiment`** — runs `.auto/measure.sh` (default) + `.auto/checks.sh`, tees full output from byte 0 to an overwriting temp log, parses `METRIC`/`TIMING`, logs into Pi's session tree (+ gitignored `.auto/log.jsonl` mirror), auto-commits **clean code only** on `keep` (managing `autoresearch/frontier/run-<N>` branches in Pareto mode), and reverts to the last kept code on non-keep, saving the attempt (`git cherry-pick -n <sha>` from the result brings it back). Pass `description` + optional `hypothesis`, `prev_learning`, `keep_on_tie`, `revisits_run`, or `asi`. Fullscreen dashboard: `/autoresearch dashboard`.
 
-## Session files
+## Pi-Native Log & Session Files
 
-All session files live in a single `.auto/` subfolder at the working directory root. This keeps everything in one place — easy to preserve across reverts, gitignore, and clean up.
+The **Pi session tree** (`autoresearch-config` / `autoresearch-run` custom entries) is the primary source of truth. Forking or rewinding in Pi (`/tree`, `/fork`) forks/rewinds your experiment history natively, and Pi compaction never deletes custom entries.
+
+Local helper scripts and mirrors live in `.auto/`, which is automatically added to `.git/info/exclude` so code branches stay 100% pure code commits and switching git branches never rewinds or conflicts with your experiment log:
 
 | File | Purpose |
 |------|---------|
 | `.auto/prompt.md` | Experiment prompt / playbook (heart of the session) |
 | `.auto/measure.sh` | Benchmark script — emits `METRIC name=value` lines |
-| `.auto/log.jsonl` | Append-only result log (written by the tools) |
-| `.auto/ideas.md` | Ideas backlog (optional) |
+| `.auto/log.jsonl` | Gitignored read-only mirror of Pi's session log (for external tools / `finalize.sh`) |
+| `.auto/ideas.md` | Ideas backlog & dead-end notes (optional) |
 | `.auto/checks.sh` | Correctness checks (optional) |
 | `.auto/config.json` | Session config (optional) |
 | `.auto/hooks/{before,after}.sh` | Lifecycle hooks (optional) |
 
-> Always create files in the `.auto/` layout. Legacy flat `autoresearch.*` files are still read for in-flight sessions, but new sessions should use `.auto/`.
-
 ## Setup
 
-1. Ask (or infer): **Goal**, **Command**, **Metric** (+ direction), **Files in scope**, **Constraints**.
-2. `git checkout -b autoresearch/<goal>-<date>`
-3. Read the source files. Understand the workload deeply before writing anything.
-4. `mkdir -p .auto`, then write `.auto/prompt.md` and `.auto/measure.sh` (see below). Commit both.
-5. `init_experiment` → run baseline → `log_experiment` → start looping immediately.
+1. Ask (or infer) the **Goal** and **Metric(s)** — single primary metric, OR 2–4 co-equal `objectives` (omit `min_delta_percent` on clean benchmarks, or keep it small — typically `0.5`–`2.0`% matching measured A/A jitter; never invent huge margins like `4`–`6`% that discard real incremental wins) — then **call `experiment_set` immediately**, before implementation or lengthy exploration. Never replace the experiment tools with handwritten logs or shell-only loops.
+2. Infer **Command**, **Files in scope**, and **Constraints**. Create `autoresearch/<goal>-<date>` if needed, preserving existing user work.
+3. Read enough source to define a representative benchmark. Write `.auto/prompt.md`, `.auto/measure.sh`, and any required `.auto/checks.sh`.
+4. Call `experiment` for every attempt. Crashes and failed checks are logged and reverted to the last kept code (with `Full run log` / `Full checks log` paths); neither establishes a baseline. If a passing command omits a required `METRIC` line, fix the script output format and re-run. **The first successful run** automatically establishes the baseline (and initial frontier point in Pareto mode).
+5. Optimize relative to that baseline/frontier and continue the tool-managed loop immediately.
 
 ### `.auto/prompt.md`
 
-This is the heart of the session. A fresh agent with no context should be able to read this file and run the loop effectively. Invest time making it excellent.
+This is the heart of the session. A fresh agent (or resumed session after compaction) should be able to read this file and run the loop effectively.
 
 ```markdown
 # Autoresearch: <goal>
@@ -48,7 +47,7 @@ This is the heart of the session. A fresh agent with no context should be able t
 <Specific description of what we're optimizing and the workload.>
 
 ## Metrics
-- **Primary**: <name> (<unit>, lower/higher is better) — the optimization target
+- **Primary / Objectives**: <name(s)> (<unit>, lower/higher is better)
 - **Secondary**: <name>, <name>, ... — independent tradeoff monitors
 
 ## How to Run
@@ -61,100 +60,51 @@ This is the heart of the session. A fresh agent with no context should be able t
 <What must NOT be touched.>
 
 ## Constraints
-<Hard rules: tests must pass, no new deps, etc.>
+<Hard rules: tests must pass, preserve precision/quality, no benchmark overfitting, etc.>
 
 ## What's Been Tried
-<Update this section as experiments accumulate. Note key wins, dead ends,
-and architectural insights so the agent doesn't repeat failed approaches.>
+<Update this section periodically with key wins, architectural insights, and dead ends.>
 ```
-
-Update `.auto/prompt.md` periodically — especially the "What's Been Tried" section — so resuming agents have full context.
 
 ### `.auto/measure.sh`
 
-Bash script (`set -euo pipefail`) that: pre-checks fast (syntax errors in <1s), runs the benchmark, and outputs structured lines to stdout. Keep the script fast — every second is multiplied by hundreds of runs.
+Bash script (`set -euo pipefail`) that pre-checks fast, runs the benchmark, and outputs structured lines to stdout. Keep it fast (default target: `300s` / 5 minutes, configurable via `experimentTimeGoalSeconds` in `.auto/config.json`).
 
-**For fast, noisy benchmarks** (< 5s), run the workload multiple times inside the script and report the median. This produces stable data points and makes the confidence score reliable from the start. Slow workloads (ML training, large builds) don't need this — single runs are fine.
+- `METRIC name=value` — required for the primary metric (or every configured Pareto objective) plus any optional secondary metrics.
+- **Optional timing:** emit `TIMING start build` / `TIMING end build`, `benchmark`, `load`, etc. (avoid reserved names `experiment`, `checks`, `agent/other`). Optional trailing Unix ms timestamp avoids stdout-buffering artifacts.
+- **For fast, noisy benchmarks** (< 5s), run multiple iterations inside the script and emit the median so confidence and Pareto dominance stay sharp.
 
-#### Structured output
+### Multi-Objective & Pareto Frontier Mode (2+ Co-Equal Objectives)
 
-- `METRIC name=value` — primary metric (must match `init_experiment`'s `metric_name`) and any secondary metrics. Parsed automatically by `run_experiment`.
-
-#### Design the script to inform optimization
-
-The script should output **whatever data helps you make better decisions in the next iteration.** Think about what you'll need to see after each run to know where to focus:
-
-- Phase timings when the workload has distinct stages
-- Error counts, failure categories, or test names when checks can fail in different ways
-- Memory usage, cache hit rates, or other runtime diagnostics when relevant
-- Anything domain-specific that would help localize regressions or identify bottlenecks
-
-The script runs the same code every iteration — but you can **update it during the loop** if you discover you need more signal. Add instrumentation as you learn what matters.
-
-#### Agent-supplied ASI via `log_experiment`
-
-Use `log_experiment`'s `asi` parameter to annotate each run with **whatever would help the next iteration make a better decision.** Free-form key/value pairs — you decide what's worth recording. Don't repeat the description or raw output; capture what you'd lose after a context reset.
-
-**Annotate failures and crashes heavily.** Discarded and crashed runs are reverted — the code changes are gone. The only record that survives is the description and ASI in `.auto/log.jsonl`. If you don't capture what you tried and why it failed, future iterations will waste time re-discovering the same dead ends.
+When optimizing genuine multi-dimensional tradeoffs (e.g. single-stream TPS ↑ + concurrent TPS ↑ + TTFT ↓):
+- Pass `objectives: [{ name, unit, direction, weight?, min_delta_percent? }, ...]` to `experiment_set`.
+- Choose `strategy`:
+  - **`"geomean"` (default):** weighted geometric-mean Pareto knee on one linear branch. Per-objective `min_delta_percent` noise margins propagate in log-space quadrature into an effective geo-mean keep threshold (printed by `experiment_set`).
+  - **`"pareto"`:** full non-dominated frontier with ε-dominance per objective. Every non-dominated `keep` creates/updates `autoresearch/frontier/run-<N>` at `HEAD`, and strictly dominated frontier branches are automatically pruned (`git branch --list 'autoresearch/frontier/*'` always equals the live frontier). You can switch to any specialist branch (`git checkout autoresearch/frontier/run-<N>`) or run `git diff autoresearch/frontier/run-A..autoresearch/frontier/run-B` to synthesize a unified crossover commit.
+- **Keep `min_delta_percent` conservative and evidence-based.** Measure real A/A run-to-run jitter (or leave it unset / `0.5`–`2.0`%). Oversized noise margins silently lock out legitimate single-subsystem gains — e.g. if one metric has `min_delta_percent` far above actual noise, real +3–5% optimizations get reverted. Always check the `Discard reason:` line returned by `experiment` when a promising run is discarded so you can distinguish a real regression from an overly strict `min_delta_percent` or `max_regression_percent` guard.
 
 ### `.auto/config.json` (optional)
 
-JSON config file that lives in `.auto/` under the pi session's working directory (`ctx.cwd`). Supported fields:
-
+Supported fields (lives under `ctx.cwd/.auto/config.json`):
 - **`maxIterations`** (number) — maximum experiments before auto-stopping.
-- **`workingDir`** (string) — override the directory for all autoresearch operations: file I/O (`.auto/log.jsonl`, `.auto/prompt.md`, `.auto/measure.sh`, `.auto/checks.sh`, `.auto/ideas.md`), command execution, and git operations. Supports absolute paths or relative paths (resolved against `ctx.cwd`). The config file itself always stays under `ctx.cwd`. Fails if the directory doesn't exist.
-
-```json
-{
-  "workingDir": "/path/to/project",
-  "maxIterations": 50
-}
-```
+- **`experimentTimeGoalSeconds`** (number) — target maximum wall time per experiment in seconds (default `300`). Exceeding this triggers a throttled coaching tip.
+- **`compactEvery`** (number) — periodic deterministic compaction cadence (every N runs).
+- **`compactAtPercent`** (number | `false`) — context-window % ceiling for compaction between experiments (default `70`; or `compactAtTokens`).
+- **`workingDir`** (string) — override working directory for session files, commands, and git.
 
 ### `.auto/checks.sh` (optional)
 
-Bash script (`set -euo pipefail`) for backpressure/correctness checks: tests, types, lint, etc. **Only create this file when the user's constraints require correctness validation** (e.g., "tests must pass", "types must check").
-
-When this file exists:
-- Runs automatically after every **passing** benchmark in `run_experiment`.
-- If checks fail, `run_experiment` reports it clearly — log as `checks_failed`.
-- Its execution time does **NOT** affect the primary metric.
-- You cannot `keep` a result when checks have failed.
-- Has a separate timeout (default 300s, configurable via `checks_timeout_seconds`).
-
-When this file does **not** exist, everything behaves exactly as before — no changes to the loop.
-
-**Keep output minimal.** Only the last 80 lines of checks output are fed back to the agent on failure. Suppress verbose progress/success output and let only errors through. This keeps context lean and helps the agent pinpoint what broke.
-
-```bash
-#!/bin/bash
-set -euo pipefail
-# Example: run tests and typecheck — suppress success output, only show errors
-pnpm test --run --reporter=dot 2>&1 | tail -50
-pnpm typecheck 2>&1 | grep -i error || true
-```
+Runs automatically after every passing benchmark when present. Failures log as `checks_failed` and revert to the last kept code and tee full output to `Full checks log: <path>`. Keep stdout/stderr lean so errors surface immediately.
 
 ## Loop Rules
 
 **LOOP FOREVER.** Never ask "should I continue?" — the user expects autonomous work.
 
-- **Primary metric is king.** Improved → `keep`. Worse/equal → `discard`. Secondary metrics rarely affect this.
-- **Annotate every run with `asi`.** Record what you learned — not what you did. What would help the next iteration or a fresh agent resuming this session?
-- **Watch the confidence score.** After 3+ runs, `log_experiment` reports a confidence score (best improvement as a multiple of the session noise floor). ≥2.0× means the improvement is likely real. <1.0× means it's within noise — consider re-running to confirm before keeping. The score is advisory — it never auto-discards.
-- **Simpler is better.** Removing code for equal perf = keep. Ugly complexity for tiny gain = probably discard.
-- **Don't thrash.** Repeatedly reverting the same idea? Try something structurally different.
-- **Crashes:** fix if trivial, otherwise log and move on. Don't over-invest.
-- **Think longer when stuck.** Re-read source files, study the profiling data, reason about what the CPU is actually doing. The best ideas come from deep understanding, not from trying random variations.
-- **Resuming:** if `.auto/prompt.md` exists, read it + git log, continue looping.
+- **Don't overfit to the benchmark.** Favor general, principled improvements that hold up on real workloads, not benchmark-specific shortcuts.
+- **Watch secondary tradeoffs.** On `keep`, the tip system flags any secondary metric that regressed `>= 5%` vs baseline — verify tradeoffs are acceptable (or use Pareto mode if they are co-equal).
+- **Annotate runs with `hypothesis` and `prev_learning` / `asi`.** Everything lives durably in Pi's session tree; capture *why* an experiment worked or failed.
+- **Every run starts clean.** Discards, crashes and failed checks revert to the last kept code. To fix an attempt instead of redoing it, run the `git cherry-pick -n <sha>` printed in its result, then call `experiment` again.
+- **Use `.auto/ideas.md`** to track deferred ideas and dead ends; prune tried items.
+- **Resume via Pi (`pi -c` / `/resume`)** to keep full Pi session-tree history; use Pi `/tree` to fork or rewind search branches cleanly.
 
-**NEVER STOP.** The user may be away for hours. Keep going until interrupted.
-
-## Ideas Backlog
-
-When you discover complex but promising optimizations that you won't pursue right now, **append them as bullets to `.auto/ideas.md`**. Don't let good ideas get lost.
-
-On resume (context limit, crash), check `.auto/ideas.md` — prune stale/tried entries, experiment with the rest. When all paths are exhausted, delete the file and write a final summary.
-
-## User Messages During Experiments
-
-If the user sends a message while an experiment is running, finish the current `run_experiment` + `log_experiment` cycle first, then incorporate their feedback in the next iteration. Don't abandon a running experiment.
+**NEVER STOP unless interrupted or native recovery is exhausted.** Respect Esc/user abort: the extension persistently pauses and requires explicit `/autoresearch resume` or `/autoresearch <context>`.

@@ -1,3 +1,6 @@
+import { parseTiming, type ExperimentTiming } from "./timing.ts";
+import type { ObjectiveDef } from "./pareto.ts";
+
 export type JsonlEntry = Record<string, unknown>;
 
 export interface AutoresearchConfigEntry extends JsonlEntry {
@@ -6,6 +9,14 @@ export interface AutoresearchConfigEntry extends JsonlEntry {
   metricName?: string;
   metricUnit?: string;
   bestDirection?: "lower" | "higher";
+  objectives?: ObjectiveDef[];
+  selectionStrategy?: "geomean" | "pareto";
+  maxRegressionPercent?: number | null;
+  maxIterations?: number | null;
+  experimentTimeGoalSeconds?: number;
+  objectiveWeights?: Record<string, number>;
+  objectiveDirections?: Record<string, "lower" | "higher">;
+  resetBaseline?: boolean;
 }
 
 export interface AutoresearchRunEntry extends JsonlEntry {
@@ -15,6 +26,7 @@ export interface AutoresearchRunEntry extends JsonlEntry {
 export interface ReconstructedMetricDef {
   name: string;
   unit: string;
+  direction?: "lower" | "higher";
 }
 
 export interface ReconstructedRun {
@@ -28,6 +40,12 @@ export interface ReconstructedRun {
   segment: number;
   confidence: number | null;
   asi?: Record<string, unknown>;
+  timing?: ExperimentTiming;
+  metricName?: string;
+  metricUnit?: string;
+  direction?: "lower" | "higher";
+  ignored?: boolean;
+  ignoreReason?: string;
 }
 
 export interface ReconstructedJsonlState {
@@ -35,9 +53,32 @@ export interface ReconstructedJsonlState {
   metricName: string;
   metricUnit: string;
   bestDirection: "lower" | "higher";
+  objectives: ObjectiveDef[];
+  selectionStrategy?: "geomean" | "pareto";
+  maxRegressionPercent?: number | null;
+  maxIterations?: number | null;
+  experimentTimeGoalSeconds?: number;
+  objectiveWeights?: Record<string, number>;
+  objectiveDirections?: Record<string, "lower" | "higher">;
   currentSegment: number;
   results: ReconstructedRun[];
   secondaryMetrics: ReconstructedMetricDef[];
+}
+
+/** The first non-ignored kept, finite measurement is the baseline; failures never are. */
+export function firstSuccessfulRun<T extends { segment: number; status: string; metric: number; ignored?: boolean }>(
+  runs: readonly T[],
+  segment: number,
+): T | undefined {
+  return runs.find((run) => !run.ignored && run.segment === segment && run.status === "keep" && Number.isFinite(run.metric));
+}
+
+/** Compare resets only when metric identity, unit and direction still agree. */
+export function firstComparableBaseline<T extends { status: string; metric: number; segment: number; ignored?: boolean; metricName?: string; metricUnit?: string; direction?: string }>(
+  runs: readonly T[], metricName: string, metricUnit: string, direction: string,
+): T | undefined {
+  return runs.find((run) => !run.ignored && run.status === "keep" && Number.isFinite(run.metric) &&
+    run.metricName === metricName && run.metricUnit === metricUnit && run.direction === direction);
 }
 
 const DEFAULT_METRIC_NAME = "metric";
@@ -86,23 +127,77 @@ function asiFrom(value: unknown): Record<string, unknown> | undefined {
   return isObjectRecord(value) ? value : undefined;
 }
 
+function objectivesFrom(value: unknown): ObjectiveDef[] {
+  if (!Array.isArray(value)) return [];
+  const out: ObjectiveDef[] = [];
+  for (const item of value) {
+    if (!isObjectRecord(item) || typeof item.name !== "string" || !item.name.trim()) continue;
+    out.push({
+      name: item.name.trim(),
+      unit: typeof item.unit === "string" ? item.unit : "",
+      direction: item.direction === "higher" ? "higher" : "lower",
+      ...weightFrom(item.weight),
+    });
+  }
+  return out;
+}
+
+function weightFrom(value: unknown): Pick<ObjectiveDef, "weight"> {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? { weight: value } : {};
+}
+
 function reconstructedState(): ReconstructedJsonlState {
   return {
     name: null,
     metricName: DEFAULT_METRIC_NAME,
     metricUnit: DEFAULT_METRIC_UNIT,
     bestDirection: DEFAULT_DIRECTION,
+    objectives: [],
     currentSegment: 0,
     results: [],
     secondaryMetrics: [],
   };
 }
 
+function recordEntries(value: unknown): Array<[string, unknown]> {
+  return value && typeof value === "object" && !Array.isArray(value) ? Object.entries(value) : [];
+}
+
+function weightsFrom(value: unknown): Record<string, number> | undefined {
+  const weights = recordEntries(value).filter(([, w]) => typeof w === "number" && Number.isFinite(w));
+  return weights.length > 0 ? (Object.fromEntries(weights) as Record<string, number>) : undefined;
+}
+
+function directionsFrom(value: unknown): Record<string, "lower" | "higher"> | undefined {
+  const directions = recordEntries(value).filter(([, d]) => d === "lower" || d === "higher");
+  return directions.length > 0 ? (Object.fromEntries(directions) as Record<string, "lower" | "higher">) : undefined;
+}
+
 function updateConfig(state: ReconstructedJsonlState, entry: AutoresearchConfigEntry): void {
   if (typeof entry.name === "string") state.name = entry.name;
   if (typeof entry.metricName === "string") state.metricName = entry.metricName;
   if (typeof entry.metricUnit === "string") state.metricUnit = entry.metricUnit;
-  state.bestDirection = directionFrom(entry.bestDirection);
+  if (entry.bestDirection === "lower" || entry.bestDirection === "higher") {
+    state.bestDirection = entry.bestDirection;
+  }
+  if (Array.isArray(entry.objectives)) {
+    state.objectives = objectivesFrom(entry.objectives);
+  }
+  if (entry.selectionStrategy === "geomean" || entry.selectionStrategy === "pareto") {
+    state.selectionStrategy = entry.selectionStrategy;
+    // An entry that names the strategy is a full settings snapshot: absent weights mean none were set.
+    state.objectiveWeights = weightsFrom(entry.objectiveWeights);
+    state.objectiveDirections = directionsFrom(entry.objectiveDirections);
+  }
+  if (entry.maxRegressionPercent === null || (typeof entry.maxRegressionPercent === "number" && entry.maxRegressionPercent > 0)) {
+    state.maxRegressionPercent = entry.maxRegressionPercent;
+  }
+  if (entry.maxIterations === null || (typeof entry.maxIterations === "number" && entry.maxIterations > 0)) {
+    state.maxIterations = entry.maxIterations;
+  }
+  if (typeof entry.experimentTimeGoalSeconds === "number" && entry.experimentTimeGoalSeconds > 0) {
+    state.experimentTimeGoalSeconds = entry.experimentTimeGoalSeconds;
+  }
 }
 
 function nextSegment(state: ReconstructedJsonlState, segment: number): number {
@@ -123,6 +218,7 @@ function runFrom(entry: AutoresearchRunEntry, segment: number): ReconstructedRun
     segment,
     confidence: typeof entry.confidence === "number" ? entry.confidence : null,
     asi: asiFrom(entry.asi),
+    timing: parseTiming(entry.timing),
   };
 }
 
@@ -175,15 +271,37 @@ export function reconstructJsonlState(jsonlContent: string): ReconstructedJsonlS
     if (!entry) continue;
 
     if (isAutoresearchConfigEntry(entry)) {
+      const shouldReset = entry.resetBaseline !== false;
       updateConfig(state, entry);
-      segment = nextSegment(state, segment);
-      state.currentSegment = segment;
+      if (shouldReset) {
+        segment = nextSegment(state, segment);
+        state.currentSegment = segment;
+      }
+      continue;
+    }
+    if (entry.type === "ignore" && typeof entry.run === "number") {
+      const target = state.results.find((r) => r.run === entry.run);
+      if (target) {
+        target.ignored = true;
+        target.ignoreReason = typeof entry.reason === "string" ? entry.reason : undefined;
+      }
+      continue;
+    }
+    if (entry.type === "unignore" && typeof entry.run === "number") {
+      const target = state.results.find((r) => r.run === entry.run);
+      if (target) {
+        target.ignored = false;
+        target.ignoreReason = undefined;
+      }
       continue;
     }
 
     if (!isAutoresearchRunEntry(entry)) continue;
 
     const run = runFrom(entry, segment);
+    run.metricName = state.metricName;
+    run.metricUnit = state.metricUnit;
+    run.direction = state.bestDirection;
     state.results.push(run);
     registerSecondaryMetrics(state, run.metrics);
   }

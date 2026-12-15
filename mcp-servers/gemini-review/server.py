@@ -33,8 +33,26 @@ from pathlib import Path
 from typing import Any
 
 
-sys.stdout = os.fdopen(sys.stdout.fileno(), "wb", buffering=0)
-sys.stdin = os.fdopen(sys.stdin.fileno(), "rb", buffering=0)
+_stdio_initialized = False
+
+
+def _init_stdio() -> None:
+    """Rebind stdio to raw unbuffered binary streams for MCP framing.
+
+    Deferred into a function (called at the top of main()) so that merely
+    IMPORTING this module has no stdio side effects. os.fdopen(fileno) defaults
+    to closefd=True and thus seizes ownership of the fd; doing that at import
+    time under a test harness that captures stdio (pytest fd-capture) closes the
+    harness's capture fd and corrupts capture for every subsequent test. Real
+    server launch (python server.py) still calls this first via main(), so
+    runtime behavior is unchanged. Idempotent."""
+    global _stdio_initialized
+    if _stdio_initialized:
+        return
+    sys.stdout = os.fdopen(sys.stdout.fileno(), "wb", buffering=0)
+    sys.stdin = os.fdopen(sys.stdin.fileno(), "rb", buffering=0)
+    _stdio_initialized = True
+
 
 SERVER_NAME = os.environ.get("GEMINI_REVIEW_SERVER_NAME", "gemini-review")
 GEMINI_BIN = os.environ.get("GEMINI_BIN", "gemini")
@@ -43,7 +61,7 @@ DEFAULT_MODEL = os.environ.get("GEMINI_REVIEW_MODEL", "")
 DEFAULT_SYSTEM = os.environ.get("GEMINI_REVIEW_SYSTEM", "")
 DEFAULT_BACKEND = os.environ.get("GEMINI_REVIEW_BACKEND", "api")
 DEFAULT_TIMEOUT_SEC = int(os.environ.get("GEMINI_REVIEW_TIMEOUT_SEC", "600"))
-DEFAULT_API_MODEL = os.environ.get("GEMINI_REVIEW_API_MODEL", "gemini-2.5-flash")
+DEFAULT_API_MODEL = os.environ.get("GEMINI_REVIEW_API_MODEL", "gemini-3.8-flash")
 DEFAULT_AGY_PRINT_TIMEOUT = os.environ.get("GEMINI_REVIEW_AGY_PRINT_TIMEOUT", f"{DEFAULT_TIMEOUT_SEC}s")
 MAX_STATUS_WAIT_SECONDS = int(os.environ.get("GEMINI_REVIEW_MAX_STATUS_WAIT_SECONDS", "30"))
 AGY_APP_DATA_DIR = Path(
@@ -1287,10 +1305,11 @@ def run_gemini_api_review(
     model_family_error = require_gemini_model(selected_model, "Gemini API")
     if model_family_error:
         return None, model_family_error
-    request_payload: dict[str, Any] = {
-        "contents": [],
-        "generationConfig": {"temperature": 0.2},
-    }
+    model_path = gemini_api_model_path(selected_model)
+    request_payload: dict[str, Any] = {"contents": []}
+    # Gemini 3.8 Flash deprecates explicit sampling parameters.
+    if not model_path.rsplit("/", 1)[-1].startswith("gemini-3.8-flash"):
+        request_payload["generationConfig"] = {"temperature": 0.2}
     selected_system = (system or DEFAULT_SYSTEM).strip()
     if selected_system:
         request_payload["systemInstruction"] = {"parts": [{"text": selected_system}]}
@@ -1308,7 +1327,6 @@ def run_gemini_api_review(
     user_parts.extend(inline_parts)
     request_payload["contents"].append({"role": "user", "parts": user_parts})
 
-    model_path = gemini_api_model_path(selected_model)
     url = f"https://generativelanguage.googleapis.com/v1beta/{model_path}:generateContent"
     request = urllib.request.Request(
         url,
@@ -1815,6 +1833,7 @@ def handle_request(request: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def main() -> None:
+    _init_stdio()
     if len(sys.argv) == 3 and sys.argv[1] == "--run-job":
         raise SystemExit(run_async_job(sys.argv[2]))
 

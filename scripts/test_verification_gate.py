@@ -12,9 +12,18 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def _isolated_default_cache(tmp_path, monkeypatch):
+    """#541: gate cache-through is default-ON (omitted-argument sentinel) — point
+    every test at a per-test tmp DB so no test touches the user's real cache or
+    another test's rows, and keep revalidation env-clean."""
+    monkeypatch.setenv("ARS_VERIFICATION_CACHE_PATH", str(tmp_path / "gate-v.db"))
+    monkeypatch.delenv("ARS_CACHE_REVALIDATE", raising=False)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT / "scripts") not in sys.path:
@@ -86,6 +95,345 @@ def test_id_keyed_unmatched_yields_false():
     outcome = verify_citation(_entry(), _clients(), ref_slug=_DEFAULT_REF_SLUG)
     assert outcome["lookup_verified"] == "false"
     assert outcome["resolver_outcomes"]["crossref"]["queried_by"] == "id"
+
+
+def test_registered_doi_without_metadata_is_unresolvable():
+    from verification_gate import verify_citation
+
+    doi = "10.5281/zenodo.3509134"
+    authority = MagicMock()
+    authority.registration_agency.return_value = "DataCite"
+    authority.metadata.return_value = None
+    outcome = verify_citation(
+        _entry(doi=doi), {**_clients(), "doi_authority": authority},
+        ref_slug=_DEFAULT_REF_SLUG, cache=None,
+    )
+
+    assert outcome["lookup_verified"] == "unresolvable"
+    authority.registration_agency.assert_called_once_with(doi)
+    authority.metadata.assert_called_once_with(doi, "DataCite")
+    assert outcome["doi_authority"]["reason"] == "metadata_unavailable"
+
+
+@pytest.mark.parametrize(("agency", "titles", "families", "expected", "reason"), [
+    ("DataCite", ("ATTENTION IS ALL YOU NEED",), ("VASWANI",), "true", "matched"),
+    ("JaLC", ("研究資料", "Attention Is All You Need"), ("山田", "Vaswani"), "true", "matched"),
+    ("DataCite", ("Ice cores",), ("Other",), "unresolvable", "title_inconclusive"),
+    ("DataCite", ("Attention Is All You Need",), ("Other",), "unresolvable", "author_unconfirmed"),
+    ("DataCite", ("Attention Is All You Need",), (), "unresolvable", "author_unconfirmed"),
+    ("DataCite", ("Attention Is Not All You Need",), ("Vaswani",), "unresolvable", "title_inconclusive"),
+])
+def test_authority_metadata_binding(agency, titles, families, expected, reason):
+    import json
+    from jsonschema import Draft202012Validator
+    from doi_authority_client import DoiMetadata
+    from verification_gate import verify_citation
+
+    authority = MagicMock()
+    authority.registration_agency.return_value = agency
+    authority.metadata.return_value = DoiMetadata(titles, families)
+    cr = MagicMock()
+    cr.doi_lookup_with_title_check.return_value = None
+    cr.title_search.return_value = {"title": ["Attention Is All You Need"]}
+    outcome = verify_citation(
+        _entry(), {**_clients(crossref=cr), "doi_authority": authority},
+        ref_slug=_DEFAULT_REF_SLUG, cache=None,
+    )
+
+    assert outcome["lookup_verified"] == expected
+    assert outcome["doi_authority"]["reason"] == reason
+    assert outcome["resolver_outcomes"]["crossref"]["status"] == "matched"
+    schema = REPO_ROOT / "shared/contracts/passport/citation_verification_summary.schema.json"
+    Draft202012Validator(json.loads(schema.read_text(encoding="utf-8"))).validate(outcome)
+
+
+@pytest.mark.parametrize(("creator_fields", "reason", "verdict"), [
+    ({"sequence": 1}, "matched", "true"),
+    ({"sequence": "1"}, "matched", "true"),
+    ({"sequence": 2}, "author_unconfirmed", "unresolvable"),
+    ({"sequence": None}, "matched", "true"),
+    ({}, "matched", "true"),
+])
+def test_jalc_first_author_uses_explicit_creator_sequence(monkeypatch, creator_fields, reason, verdict):
+    from scripts.doi_authority_client import DoiAuthorityClient
+    from verification_gate import verify_citation
+
+    entry = _entry()
+    creator = {"names": [{"last_name": "Vaswani"}], **creator_fields}
+    authority = DoiAuthorityClient()
+    monkeypatch.setattr(authority, "_lookup_json", MagicMock(side_effect=[
+        [{"DOI": entry["doi"], "RA": "JaLC"}],
+        {"status": "OK", "data": {
+            "doi": entry["doi"],
+            "title_list": [{"title": entry["title"]}],
+            "creator_list": [creator],
+        }},
+    ]))
+
+    outcome = verify_citation(
+        entry, {**_clients(), "doi_authority": authority}, ref_slug=_DEFAULT_REF_SLUG, cache=None,
+    )
+
+    assert outcome["doi_authority"]["reason"] == reason
+    assert outcome["lookup_verified"] == verdict
+
+
+def test_jalc_japanese_only_title_preserves_openalex_doi_match():
+    from doi_authority_client import DoiMetadata
+    from verification_gate import verify_citation
+
+    authority = MagicMock()
+    authority.registration_agency.return_value = "JaLC"
+    authority.metadata.return_value = DoiMetadata(("注意機構だけで十分である",), ("Vaswani",))
+    clients = {**_clients(), "doi_authority": authority}
+    clients["openalex"].doi_lookup_with_title_check.return_value = {"title": _entry()["title"]}
+
+    outcome = verify_citation(_entry(), clients, ref_slug=_DEFAULT_REF_SLUG, cache=None)
+
+    assert outcome["lookup_verified"] == "true"
+    assert outcome["doi_authority"]["index_doi_match"] is True
+    assert outcome["doi_authority"]["reason"] == "title_inconclusive"
+
+
+@pytest.mark.parametrize("placeholder", ["", "-", "...", "—"])
+@pytest.mark.parametrize("side", ["citation", "agency", "both"])
+def test_empty_normalized_title_cannot_bind_doi(placeholder, side):
+    from doi_authority_client import DoiMetadata
+    from verification_gate import verify_citation
+
+    entry = _entry()
+    citation_title = placeholder if side in ("citation", "both") else entry["title"]
+    agency_title = placeholder if side in ("agency", "both") else entry["title"]
+    authority = MagicMock()
+    authority.registration_agency.return_value = "DataCite"
+    authority.metadata.return_value = DoiMetadata((agency_title,), ("Vaswani",))
+
+    outcome = verify_citation(
+        _entry(title=citation_title), {**_clients(), "doi_authority": authority},
+        ref_slug=_DEFAULT_REF_SLUG, cache=None,
+    )
+
+    assert outcome["lookup_verified"] == "unresolvable"
+    assert outcome["doi_authority"]["reason"] == "metadata_unavailable"
+
+
+@pytest.mark.parametrize(("agency", "expected", "reason"), [
+    (None, "false", "doi_not_registered"),
+    ("EIDR", "unresolvable", "unsupported_agency"),
+    ("Crossref", "true", "index_managed"),
+])
+def test_authority_registration_precedence(agency, expected, reason):
+    from verification_gate import verify_citation
+
+    authority = MagicMock()
+    authority.registration_agency.return_value = agency
+    cr = MagicMock()
+    cr.doi_lookup_with_title_check.return_value = None
+    cr.title_search.return_value = {"title": ["Attention Is All You Need"]}
+    outcome = verify_citation(
+        _entry(), {**_clients(crossref=cr), "doi_authority": authority},
+        ref_slug=_DEFAULT_REF_SLUG, cache=None,
+    )
+    assert outcome["lookup_verified"] == expected
+    assert outcome["doi_authority"]["reason"] == reason
+    authority.metadata.assert_not_called()
+
+
+@pytest.mark.parametrize("module_path", ["doi_authority_client", "scripts.doi_authority_client"])
+def test_authority_outage_preserves_index_match(monkeypatch, module_path):
+    from importlib import import_module
+    from verification_gate import verify_citation
+
+    authority = import_module(module_path).DoiAuthorityClient()
+    monkeypatch.setattr(authority, "_open", MagicMock(side_effect=TimeoutError("timeout")))
+    metadata = MagicMock()
+    monkeypatch.setattr(authority, "metadata", metadata)
+    cr = MagicMock()
+    cr.doi_lookup_with_title_check.return_value = {"title": ["Attention Is All You Need"]}
+    outcome = verify_citation(
+        _entry(), {**_clients(crossref=cr), "doi_authority": authority},
+        ref_slug=_DEFAULT_REF_SLUG, cache=None,
+    )
+    assert outcome["lookup_verified"] == "true"
+    assert outcome["doi_authority"]["reason"] == "registration_unavailable"
+    metadata.assert_not_called()
+
+
+@pytest.mark.parametrize("overrides", [{"doi": None}, {"obtained_via": "manual"}])
+def test_authority_is_not_called_without_a_doi_or_for_a_manual_entry(overrides):
+    from verification_gate import verify_citation
+
+    authority = MagicMock()
+    outcome = verify_citation(
+        _entry(**overrides), {**_clients(), "doi_authority": authority},
+        ref_slug=_DEFAULT_REF_SLUG, cache=None,
+    )
+    assert outcome["lookup_verified"] == "unresolvable"
+    assert "doi_authority" not in outcome
+    authority.registration_agency.assert_not_called()
+
+
+def test_registered_doi_with_preexisting_cached_index_misses():
+    from verification_gate import verify_citation
+
+    entry = _entry(doi="10.5281/zenodo.3509134")
+    legacy = verify_citation(entry, _clients(), ref_slug=_DEFAULT_REF_SLUG)
+    assert legacy["lookup_verified"] == "false"
+
+    authority = MagicMock()
+    authority.registration_agency.return_value = "DataCite"
+    authority.metadata.return_value = None
+    clients = {**_clients(), "doi_authority": authority}
+    warm = verify_citation(entry, clients, ref_slug=_DEFAULT_REF_SLUG)
+    assert "cache_age_days" in warm
+    clients["semantic_scholar"].lookup.assert_not_called()
+    cold = verify_citation(entry, clients, ref_slug=_DEFAULT_REF_SLUG, cache=None)
+    assert warm["lookup_verified"] == cold["lookup_verified"] == "unresolvable"
+    assert warm["doi_authority"] == cold["doi_authority"]
+    assert warm["resolver_outcomes"] == cold["resolver_outcomes"] == legacy["resolver_outcomes"]
+
+
+@pytest.mark.parametrize("s2_doi_match", [False, True])
+def test_only_doi_keyed_index_hits_bind_a_registered_doi(monkeypatch, s2_doi_match):
+    from semantic_scholar_client import SemanticScholarClient
+    from verification_gate import verify_citation
+
+    authority = MagicMock()
+    authority.registration_agency.return_value = "DataCite"
+    authority.metadata.return_value = None
+    s2 = SemanticScholarClient()
+    doi_lookup = MagicMock(return_value={"matched": s2_doi_match, "paperId": "doi-hit"})
+    monkeypatch.setattr(s2, "_lookup_by_doi", doi_lookup)
+    monkeypatch.setattr(s2, "_lookup_by_title", MagicMock(return_value={
+        "matched": True, "paperId": "title-hit",
+    }))
+    clients = {**_clients(semantic_scholar=s2), "doi_authority": authority}
+    cold = verify_citation(_entry(), clients, ref_slug=_DEFAULT_REF_SLUG)
+    warm = verify_citation(_entry(), clients, ref_slug=_DEFAULT_REF_SLUG)
+
+    assert cold["lookup_verified"] == warm["lookup_verified"] == (
+        "true" if s2_doi_match else "unresolvable"
+    )
+    assert cold["resolver_outcomes"]["semantic_scholar"]["status"] == "matched"
+    assert cold["doi_authority"]["index_doi_match"] is s2_doi_match
+    assert warm["doi_authority"] == cold["doi_authority"]
+    doi_lookup.assert_called_once()
+
+
+@pytest.mark.parametrize("instance_override", [False, True], ids=["subclass", "instance"])
+def test_s2_lookup_override_keeps_gate_offline(monkeypatch, instance_override):
+    from semantic_scholar_client import SemanticScholarClient
+    from verification_gate import verify_citation
+
+    class OfflineS2(SemanticScholarClient):
+        def lookup(self, entry):
+            return {"matched": True, "paperId": "offline"}
+
+    if instance_override:
+        s2 = SemanticScholarClient()
+        monkeypatch.setattr(s2, "lookup", MagicMock(return_value={
+            "matched": True, "paperId": "offline",
+        }))
+    else:
+        s2 = OfflineS2()
+    transport = MagicMock(return_value={})
+    monkeypatch.setattr(s2, "_request", transport)
+    outcome = verify_citation(
+        _entry(), _clients(semantic_scholar=s2), ref_slug=_DEFAULT_REF_SLUG, cache=None,
+    )
+
+    transport.assert_not_called()
+    assert outcome["resolver_outcomes"]["semantic_scholar"]["status"] == "matched"
+    assert outcome["lookup_verified"] == "true"
+
+
+def test_s2_class_lookup_patch_keeps_gate_offline(monkeypatch):
+    from semantic_scholar_client import SemanticScholarClient
+    from verification_gate import verify_citation
+
+    s2 = SemanticScholarClient()
+    transport = MagicMock(return_value={})
+    monkeypatch.setattr(s2, "_request", transport)
+    entry = _entry()
+    with patch.object(SemanticScholarClient, "lookup", return_value={"matched": True}) as lookup:
+        outcome = verify_citation(
+            entry, _clients(semantic_scholar=s2), ref_slug=_DEFAULT_REF_SLUG, cache=None,
+        )
+
+    lookup.assert_called_once_with(entry)
+    transport.assert_not_called()
+    assert outcome["lookup_verified"] == "true"
+
+
+@pytest.mark.parametrize(("agency", "doi_hit_verdict", "title_hit_verdict"), [
+    ("DataCite", "true", "unresolvable"),
+    ("Crossref", "true", "true"),
+    (None, "false", "false"),
+])
+@pytest.mark.parametrize("s2_doi_match", [False, True])
+def test_authority_check_requeries_legacy_s2_positive_without_match_source(
+    tmp_path, monkeypatch, agency, doi_hit_verdict, title_hit_verdict, s2_doi_match,
+):
+    from contamination_signals import RESOLVER_DECISION_VERSION
+    from semantic_scholar_client import SemanticScholarClient
+    from verification_gate import verify_citation
+
+    cache = _tmp_cache(tmp_path, monkeypatch)
+    entry = _entry()
+    query_form = f"doi:{entry['doi']}|title:{entry['title']}"
+    cache.put(entry["citation_key"], "semantic_scholar", query_form, {
+        "matched": True, "queried_by": "id", "decision_version": RESOLVER_DECISION_VERSION,
+    })
+    authority = MagicMock()
+    authority.registration_agency.return_value = agency
+    authority.metadata.return_value = None
+    s2 = SemanticScholarClient()
+    doi_lookup = MagicMock(return_value={"matched": s2_doi_match, "paperId": "doi-hit"})
+    monkeypatch.setattr(s2, "_lookup_by_doi", doi_lookup)
+    monkeypatch.setattr(s2, "_lookup_by_title", MagicMock(return_value={
+        "matched": True, "paperId": "title-hit",
+    }))
+
+    clients = {**_clients(semantic_scholar=s2), "doi_authority": authority}
+    outcome = verify_citation(entry, clients, ref_slug=_DEFAULT_REF_SLUG, cache=cache)
+
+    doi_lookup.assert_called_once_with(entry["doi"], entry["title"])
+    refreshed = cache.get(entry["citation_key"], "semantic_scholar", query_form)
+    assert refreshed["matched_by"] == ("doi" if s2_doi_match else "title")
+    cold = verify_citation(entry, clients, ref_slug=_DEFAULT_REF_SLUG, cache=None)
+    expected = doi_hit_verdict if s2_doi_match else title_hit_verdict
+    assert outcome["lookup_verified"] == cold["lookup_verified"] == expected
+    assert outcome["doi_authority"] == cold["doi_authority"]
+    assert cold["doi_authority"]["index_doi_match"] is s2_doi_match
+    assert outcome["resolver_outcomes"] == cold["resolver_outcomes"]
+    assert cold["resolver_outcomes"]["semantic_scholar"]["matched_by"] == refreshed["matched_by"]
+
+
+def test_authority_check_requeries_s2_doi_match_cached_as_title_query(tmp_path, monkeypatch):
+    import json
+    from jsonschema import Draft202012Validator
+    from contamination_signals import RESOLVER_DECISION_VERSION
+    from verification_gate import verify_citation
+
+    cache = _tmp_cache(tmp_path, monkeypatch)
+    entry = _entry()
+    query_form = f"doi:{entry['doi']}|title:{entry['title']}"
+    cache.put(entry["citation_key"], "semantic_scholar", query_form, {
+        "matched": True, "matched_by": "doi", "queried_by": "title",
+        "decision_version": RESOLVER_DECISION_VERSION,
+    })
+    authority = MagicMock()
+    authority.registration_agency.return_value = "DataCite"
+    authority.metadata.return_value = None
+    clients = {**_clients(), "doi_authority": authority}
+
+    outcome = verify_citation(entry, clients, ref_slug=_DEFAULT_REF_SLUG, cache=cache)
+
+    clients["semantic_scholar"].lookup.assert_called_once_with(entry)
+    assert outcome["doi_authority"]["index_doi_match"] is False
+    assert outcome["lookup_verified"] == "unresolvable"
+    schema = REPO_ROOT / "shared/contracts/passport/citation_verification_summary.schema.json"
+    Draft202012Validator(json.loads(schema.read_text(encoding="utf-8"))).validate(outcome)
 
 
 def test_title_only_unmatched_yields_unresolvable():
@@ -318,13 +666,123 @@ def test_verify_passport_outputs_are_schema_valid():
         assert errors == [], f"summary must validate: {errors}"
 
 
-def test_cache_argument_is_honest_not_silent_noop():
-    """cache wiring at this layer is a forward-decl; passing a non-None cache
-    must raise (not silently drop it), so a caller is never misled into
-    thinking caching took effect."""
+def _tmp_cache(tmp_path, monkeypatch):
+    from verification_cache import VerificationCache
+    monkeypatch.setenv("ARS_VERIFICATION_CACHE_PATH", str(tmp_path / "v.db"))
+    return VerificationCache()
+
+
+def test_cache_through_miss_populates_then_hit_skips_network(tmp_path, monkeypatch):
+    """#541 (closes the Delta-2 forward-decl): first run with a cache populates
+    it (network runs); second run with FRESH clients is served from cache and
+    makes no resolver call; the fresh-hit summary carries the #541 advisory
+    fields with a young age and no advisory flag."""
     from verification_gate import verify_citation
-    with pytest.raises(NotImplementedError):
-        verify_citation(_entry(), _clients(), ref_slug=_DEFAULT_REF_SLUG, cache=object())
+
+    cache = _tmp_cache(tmp_path, monkeypatch)
+    monkeypatch.delenv("ARS_CACHE_STALE_ADVISORY_DAYS", raising=False)
+
+    first_clients = _clients()
+    s1 = verify_citation(_entry(), first_clients, ref_slug=_DEFAULT_REF_SLUG,
+                         cache=cache)
+    assert first_clients["crossref"].doi_lookup_with_title_check.called
+
+    second_clients = _clients()
+    s2 = verify_citation(_entry(), second_clients, ref_slug=_DEFAULT_REF_SLUG,
+                         cache=cache)
+    second_clients["crossref"].doi_lookup_with_title_check.assert_not_called()
+    second_clients["semantic_scholar"].lookup.assert_not_called()
+    assert s2["lookup_verified"] == s1["lookup_verified"]
+    assert s2["cache_age_days"] >= 0.0
+    assert s2["cache_stale_advisory"] is False
+
+
+def test_explicit_cache_none_is_the_live_opt_out():
+    """EXPLICIT cache=None keeps the historical live path (no #541 fields);
+    omission means default cache-through per the sentinel semantics."""
+    from verification_gate import verify_citation
+
+    s = verify_citation(_entry(), _clients(), ref_slug=_DEFAULT_REF_SLUG,
+                        cache=None)
+    assert "cache_age_days" not in s
+    assert "cache_stale_advisory" not in s
+
+
+def test_omitted_cache_defaults_on_and_env_drives_revalidation(tmp_path, monkeypatch):
+    """#541 sentinel: omitting cache constructs the default VerificationCache
+    (env-pathed) — a second omitted-arg call is served from cache; and
+    ARS_CACHE_REVALIDATE=1 alone (no explicit argument) bypasses a stale row."""
+    import sqlite3
+    from datetime import datetime, timedelta, timezone
+    from verification_gate import verify_citation
+    from verification_cache import VerificationCache
+
+    monkeypatch.setenv("ARS_VERIFICATION_CACHE_PATH", str(tmp_path / "d.db"))
+    verify_citation(_entry(), _clients(), ref_slug=_DEFAULT_REF_SLUG)
+    second = _clients()
+    s = verify_citation(_entry(), second, ref_slug=_DEFAULT_REF_SLUG)
+    second["crossref"].doi_lookup_with_title_check.assert_not_called()
+    assert "cache_age_days" in s
+
+    ts = (datetime.now(timezone.utc) - timedelta(days=40)).isoformat()
+    with sqlite3.connect(VerificationCache().path) as conn:
+        conn.execute("UPDATE verification_cache SET verification_timestamp = ?", (ts,))
+    monkeypatch.setenv("ARS_CACHE_REVALIDATE", "1")
+    reval = _clients()
+    verify_citation(_entry(), reval, ref_slug=_DEFAULT_REF_SLUG)
+    assert reval["crossref"].doi_lookup_with_title_check.called
+
+
+def test_malformed_typed_payload_is_a_miss_for_the_gate(tmp_path, monkeypatch):
+    """#541 typed-hit validation: a current-version row with a string
+    "matched" or an invalid queried_by never serves the gate (live recompute
+    runs), so it cannot launder into lookup_verified."""
+    from verification_gate import verify_citation
+    from verification_cache import VerificationCache
+    from contamination_signals import RESOLVER_DECISION_VERSION
+
+    monkeypatch.setenv("ARS_VERIFICATION_CACHE_PATH", str(tmp_path / "m.db"))
+    cache = VerificationCache()
+    qf = "doi:10.5555/abc|title:Attention Is All You Need"
+    for resolver in ("crossref", "openalex", "semantic_scholar"):
+        cache.put("vaswani2017", resolver, qf, {
+            "matched": "false", "queried_by": None,
+            "decision_version": RESOLVER_DECISION_VERSION})
+    clients = _clients()
+    s = verify_citation(_entry(), clients, ref_slug=_DEFAULT_REF_SLUG, cache=cache)
+    assert clients["crossref"].doi_lookup_with_title_check.called
+    assert s["lookup_verified"] != "true"
+
+
+def test_revalidate_stale_bypasses_old_rows(tmp_path, monkeypatch):
+    """#541 ARS_CACHE_REVALIDATE: a hit older than the threshold is recomputed
+    live (network runs again) and re-cached; without the flag the old row is
+    served with the stale advisory set."""
+    import sqlite3
+    from datetime import datetime, timedelta, timezone
+    from verification_gate import verify_citation
+
+    cache = _tmp_cache(tmp_path, monkeypatch)
+    monkeypatch.delenv("ARS_CACHE_STALE_ADVISORY_DAYS", raising=False)
+
+    verify_citation(_entry(), _clients(), ref_slug=_DEFAULT_REF_SLUG, cache=cache)
+    ts = (datetime.now(timezone.utc) - timedelta(days=40)).isoformat()
+    with sqlite3.connect(cache.path) as conn:
+        conn.execute("UPDATE verification_cache SET verification_timestamp = ?", (ts,))
+
+    served = _clients()
+    s = verify_citation(_entry(), served, ref_slug=_DEFAULT_REF_SLUG, cache=cache)
+    served["crossref"].doi_lookup_with_title_check.assert_not_called()
+    assert s["cache_stale_advisory"] is True
+    assert s["cache_age_days"] > 30
+
+    revalidated = _clients()
+    s2 = verify_citation(_entry(), revalidated, ref_slug=_DEFAULT_REF_SLUG,
+                         cache=cache, revalidate_stale=True)
+    assert revalidated["crossref"].doi_lookup_with_title_check.called
+    # rows were re-populated fresh -> no advisory (fields present only if any
+    # outcome was cache-served; a full live recompute may omit them entirely)
+    assert not s2.get("cache_stale_advisory", False)
 
 
 @pytest.mark.parametrize("bad", [None, "", 0, 123, ["slug"], {"slug": 1}])

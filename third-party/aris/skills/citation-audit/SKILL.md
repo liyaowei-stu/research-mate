@@ -1,11 +1,22 @@
 ---
 name: citation-audit
 description: "Zero-context verification that every bibliographic entry in the paper is real, correctly attributed, and used in a context the cited paper actually supports — catching hallucinated authors, wrong years, fabricated venues, version mismatches, and wrong-context citations. Use when user says \"审查引用\", \"check citations\", \"citation audit\", \"verify references\", \"引用核对\", or before submission to ensure bibliography integrity."
-argument-hint: "[paper-directory-or-bib-file] [--uncited] [— soft-only]"
-allowed-tools: Bash(*), Read, Grep, Glob, Edit, Write, mcp__codex__codex, WebSearch, WebFetch
+argument-hint: "[paper-directory-or-bib-file] [--uncited] [--local-sources <manifest.json>] [— soft-only]"
+allowed-tools: Bash(*), Read, Grep, Glob, Edit, Write, mcp__codex__codex, WebSearch, WebFetch, mcp__antigravity__antigravity, mcp__antigravity__antigravity-reply, mcp__grok__grok, mcp__grok__grok-reply, mcp__claude-review__review, mcp__claude-review__review_reply, mcp__claude-review__review_start, mcp__claude-review__review_reply_start, mcp__claude-review__review_status
 ---
 
 # Citation Audit
+
+> **Before each reviewer slot**, follow [Selectable Reviewers](../shared-references/reviewer-backends.md):
+> resolve invocation → `.aris/reviewer.json` → Claude Code default (Codex MCP)
+> with `reviewer_route.py` through the canonical helper resolver, preserving this
+> slot's tier, fresh contexts, source/image inputs and deterministic gates.
+> Codex examples/pins below apply only to `backend=codex`; other routes use their
+> own first-call/reply contract. Save the route and actual returned identity;
+> unavailable selections are `REVIEW_UNAVAILABLE`. Classify acceptance from actual
+> families/completion/scope. Forward invocation reviewer/model/effort overrides
+> to reviewer-bearing children. Generation workers are unchanged.
+
 
 > 🔒 **Do not wrap this skill in `/loop`, `/schedule`, or `CronCreate`.** It is
 > verdict-bearing — it judges bibliographic correctness. Re-running that verdict
@@ -45,7 +56,7 @@ The dangerous citation problems are **not** wildly fake citations — those are 
 
 ## Constants
 
-- **REVIEWER_MODEL = `gpt-5.5`** — Used via Codex MCP. Default for cross-model review with web access.
+- **REVIEWER_MODEL = `gpt-6-astra`** — Used via Codex MCP. Default for cross-model review with web access.
 - **CONTEXT_POLICY = `fresh`** — Each audit run uses a new reviewer thread (REVIEWER_BIAS_GUARD). Never `codex-reply`.
 - **WEB_SEARCH = required** — The reviewer must perform real web/DBLP/arXiv lookups, not pattern-match from memory.
 - **OUTPUT = `CITATION_AUDIT.md`** — Human-readable per-entry verdict report.
@@ -80,13 +91,50 @@ If the user passed `--uncited`, also compute the set difference `bib_keys \ cite
 
 Save the extracted contexts to `paper/.aris/citation-audit/contexts.txt` so the reviewer can read it directly. Use the paper-dir-relative path `.aris/citation-audit/contexts.txt` when recording the file in `audited_input_hashes`; do not stage under `/tmp` or other transient locations that the verifier cannot rehash later.
 
+### Step 2.5: Build local citation evidence packets (opt-in)
+
+Use `--local-sources <manifest.json>` when the user supplies candidate source files.
+For each cited key, use the bibliography DOI or title and the contexts from Step 2.
+Keep the candidate paths relative to the paper directory. The helper manifest is
+a JSON array with one entry per citation key.
+
+```json
+[
+  {
+    "key": "example2026",
+    "doi": "10.0000/example",
+    "title": "Example Study",
+    "contexts": [{"file": "sections/intro.tex", "line": 12, "sentence": "A cited claim."}],
+    "sources": ["sources/example2026.pdf"]
+  }
+]
+```
+
+With the paper directory and manifest path resolved, locate
+`citation_source_precheck.py` through the [canonical helper resolver](../shared-references/integration-contract.md).
+Run `python3 "$CITATION_SOURCE_PRECHECK" "$PAPER_DIR" "$SOURCE_MANIFEST"`.
+On success, save stdout as `.aris/citation-audit/source-precheck.json` under the
+paper directory. Use Policy B if the helper fails or is unavailable. Report
+that local source preflight is unavailable and continue the normal audit.
+
+The preflight reads only the named local files. PDF first-page text extraction
+uses the optional `pypdf` package. UTF-8 `.txt` and `.md` exports work with the
+standard library. Incomplete bibliography metadata is reported per citation.
+Pass each entry's candidate evidence and status to its reviewer.
+Use a `confirmed` source as a starting point for reading the actual paper.
+`missing`, `mismatch`, `unreadable`, and `ambiguous` are source-preparation
+findings. The cross-model reviewer still checks whether the evidence supports
+each use and applies the usual verdict rules.
+
 ### Step 3: Send each entry to fresh cross-model reviewer
 
 For each **cited** bib entry — i.e., each key in `cited_keys` with at least one extracted citation context — invoke `mcp__codex__codex` (NOT `codex-reply` — fresh thread per entry, or batch with explicit per-entry isolation). Do **not** send entries in `bib_keys \ cited_keys` to the reviewer; those are detect-only and surface only when `--uncited` is explicitly enabled (see "Uncited Entry Detection" below).
 
+> Resolve this reviewer slot first; the following is the `backend=codex` example.
+
 ```
 mcp__codex__codex:
-  model: gpt-5.5
+  model: gpt-6-astra
   config: {"model_reasoning_effort": "xhigh"}
   sandbox: read-only
   prompt: |
@@ -422,8 +470,8 @@ The artifact conforms to the schema in `shared-references/assurance-contract.md`
   },
   "trace_path":       ".aris/traces/citation-audit/<date>_run<NN>/",
   "thread_id":        "<codex mcp thread id>",
-  "reviewer_model":   "gpt-5.5",
-  "reviewer_reasoning": "xhigh",
+  "reviewer_model":   "<resolved — the model that actually ran (target: gpt-6-astra)>",
+  "reviewer_reasoning": "<resolved — the effort that actually ran (target: xhigh)>",
   "generated_at":     "<UTC ISO-8601>",
   "details": {
     "total_entries":  <int>,                 // count of audited cited entries (= |cited_keys|), NOT the bib-file size
@@ -462,6 +510,11 @@ contexts. Do NOT hash extracted contexts from `/tmp` or other transient
 paths — if you need to stage extracted contexts, materialize them under
 `paper/.aris/` so the verifier can rehash reproducibly. Do NOT hash
 repo-wide unions or the reviewer's self-reported opened subset.
+
+When local source preflight was used, also hash the saved report and include the
+recorded SHA-256 for every candidate file that the helper hashed. A changed
+candidate can change the result for the citation even when it did not match.
+Rerun the preflight after staging a previously missing source file.
 
 **Path convention** (must match `verify_paper_audits.sh`): keys are
 **paths relative to the paper directory** (no `paper/` prefix — the

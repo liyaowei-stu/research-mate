@@ -1,6 +1,6 @@
 # Top Journals by Field — Key Academic Discipline Journal Directory
 
-This document is used by `field_analyst_agent` and `eic_agent` as a reference for calibrating EIC identity and assessing journal fit.
+This document is used by `field_analyst_agent` and `eic_agent` as a reference for calibrating the Journal-Fit Reviewer identity and assessing journal fit.
 
 ---
 
@@ -97,7 +97,6 @@ This document is used by `field_analyst_agent` and `eic_agent` as a reference fo
 
 | Journal | Publisher | Impact Factor Range | Typical Review Preferences |
 |---------|----------|-------------------|---------------------------|
-| *Nature Engineering* | Springer Nature | — | Interdisciplinary engineering breakthroughs |
 | *Journal of Engineering Education* | ASEE/Wiley | 3-5 | Engineering education research |
 | *IEEE Transactions* (various branches) | IEEE | 5-15 | Technical contributions, experimental validation |
 | *International Journal of Engineering Education* | TEMPUS | 1-3 | International engineering education journal |
@@ -111,10 +110,20 @@ This document is used by `field_analyst_agent` and `eic_agent` as a reference fo
 |---------|----------|-------------------|---------------------------|
 | *The Lancet* | Elsevier | 90-170 | Highest standards, global health |
 | *BMJ (British Medical Journal)* | BMJ | 90-100 | Clinical research, public health policy |
+| *The New England Journal of Medicine* | Massachusetts Medical Society | 80-90 | Practice-changing clinical trials, general and internal medicine |
+| *JAMA* | American Medical Association | 60-70 | Clinical research across general medicine, public health |
 | *Medical Education* | Wiley | 5-7 | Medical education research |
 | *Academic Medicine* | AAMC | 6-8 | Medical education, academic medicine |
 | *BMC Medical Education* | Springer | 3-4 | Open access, medical education |
 | *Advances in Health Sciences Education* | Springer | 3-5 | Health sciences education theory |
+
+### Clinical Pharmacology & Epidemiology
+| Journal | Publisher | Impact Factor Range | Typical Review Preferences |
+|---------|----------|-------------------|---------------------------|
+| *Clinical Pharmacology & Therapeutics* | Wiley (ASCPT) | 4-6 | Drug development, pharmacokinetics/pharmacodynamics, precision dosing |
+| *British Journal of Clinical Pharmacology* | Wiley (BPS) | 2-4 | Clinical pharmacology, prescribing, medicines safety |
+| *American Journal of Epidemiology* | Oxford University Press | 4-5 | Epidemiologic methods and empirical findings |
+| *International Journal of Epidemiology* | Oxford University Press | 5-7 | Population health, cohort profiles, epidemiologic methods |
 
 ---
 
@@ -151,7 +160,7 @@ This document is used by `field_analyst_agent` and `eic_agent` as a reference fo
 
 ## Usage Guide
 
-### Logic for Selecting Journals for EIC
+### Logic for Selecting Journals for the Journal-Fit Reviewer
 
 1. **Match the discipline first**: Find the corresponding journal list from the paper's primary discipline
 2. **Then match quality**: Select an appropriate tier of journal based on the paper's quality
@@ -192,15 +201,15 @@ This document is used by `field_analyst_agent` and `eic_agent` as a reference fo
 | Asia Pacific Journal of Education | Education | Taylor & Francis | Q2; pan-Asian education research |
 | International Journal of Educational Development | Development Education | Elsevier | Q1; includes Asia extensively |
 | Compare: A Journal of Comparative and International Education | Comparative Ed | Taylor & Francis | Q1; strong Asian coverage |
-| Asian Journal of Social Science | Social Sciences | Brill | Multidisciplinary Asian studies |
+| Asian Journal of Social Science | Social Sciences | Elsevier | Multidisciplinary Asian studies |
 
 ### Open Access Options (by Field)
 
-| Field | OA Journal | Publisher | APC (USD) | Notes |
+| Field | OA Journal | Publisher | APC (USD unless stated) | Notes |
 |-------|-----------|-----------|-----------|-------|
 | Education | Frontiers in Education | Frontiers | ~$1,350 | Q2; fast review; broad scope |
-| Multidisciplinary | PLOS ONE | PLOS | ~$1,931 | Q1; accepts all fields; rigorous methodology focus |
-| Higher Education | Education Sciences | MDPI | ~$1,800 | Q2; HE section available |
+| Multidisciplinary | PLOS ONE | PLOS | $2,477 | Q1; accepts all fields; rigorous methodology focus |
+| Higher Education | Education Sciences | MDPI | CHF 2,000 | Q2; HE section available |
 | Educational Technology | International Journal of Educational Technology in Higher Education | Springer | Free (funded) | Q1; excellent for ed-tech research |
-| Social Sciences | Social Sciences | MDPI | ~$1,600 | Q2; broad social science scope |
+| Social Sciences | Social Sciences | MDPI | CHF 1,800 (CHF 2,000 from 1 January 2027) | Q2; broad social science scope |
 | Asian Studies | Asian Education and Development Studies | Emerald | ~$3,350 | Q2; specifically Asian education development |

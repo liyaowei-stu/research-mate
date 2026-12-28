@@ -16,6 +16,13 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def _isolated_cache(tmp_path, monkeypatch):
+    """#541: the CLI defaults to cache-through — point every test at a tmp DB
+    so no test ever touches the user's real ~/.cache/ars/verification.db."""
+    monkeypatch.setenv("ARS_VERIFICATION_CACHE_PATH", str(tmp_path / "cli-v.db"))
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -108,6 +115,33 @@ def test_cli_missing_file_errors(tmp_path):
     from verify_passport import run
     rc = run([str(tmp_path / "nope.yaml")], clients_factory=_no_network_clients)
     assert rc != 0
+
+
+@pytest.mark.parametrize("first_author", [None, "Doe, J.", {"family": None}, {"family": 1}])
+def test_cli_continues_after_unreadable_first_author(tmp_path, capsys, first_author):
+    from doi_authority_client import DoiMetadata
+    from verify_passport import run
+
+    passport = _write_passport(tmp_path, [
+        _entry(authors=[first_author, {"family": "Doe"}]),
+        _entry(citation_key="b"),
+    ])
+    authority = MagicMock()
+    authority.registration_agency.return_value = "DataCite"
+    authority.metadata.return_value = DoiMetadata(("T",), ("Doe",))
+    rc = run(
+        [str(passport), "--synthetic-ref-slug", "citation_key"],
+        clients_factory=lambda: {**_no_network_clients(), "doi_authority": authority},
+    )
+
+    assert rc == 0
+    first, second = json.loads(capsys.readouterr().out)
+    assert first["citation_key"] == "a"
+    assert first["doi_authority"]["reason"] == "author_unconfirmed"
+    assert first["lookup_verified"] == "unresolvable"
+    assert second["citation_key"] == "b"
+    assert second["doi_authority"]["reason"] == "matched"
+    assert second["lookup_verified"] == "true"
 
 
 def test_cli_requires_path_arg():

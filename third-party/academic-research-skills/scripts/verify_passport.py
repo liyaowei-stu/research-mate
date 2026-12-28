@@ -22,6 +22,7 @@ Spec: docs/design/2026-05-21-v3.10-182-promote-citation-gate-spec.md §2 Delta 5
 from __future__ import annotations
 
 import argparse
+import os
 import json
 import sys
 from pathlib import Path
@@ -35,17 +36,19 @@ except ImportError:  # pragma: no cover
 
 
 def _real_clients() -> dict:
-    """Construct the four production resolver clients. Imported lazily so the
+    """Construct the production index and DOI authority clients. Imported lazily so the
     CLI module loads without network deps and tests can inject a stub factory.
     Dual-path import: under `python -m scripts.verify_passport` the repo root is
     on sys.path (not scripts/), so the bare imports fall back to scripts.*."""
     try:
         from crossref_client import CrossrefClient
+        from doi_authority_client import DoiAuthorityClient
         from openalex_client import OpenAlexClient
         from arxiv_client import ArxivClient
         from semantic_scholar_client import SemanticScholarClient
     except ImportError:  # pragma: no cover - exercised via `python -m`
         from scripts.crossref_client import CrossrefClient
+        from scripts.doi_authority_client import DoiAuthorityClient
         from scripts.openalex_client import OpenAlexClient
         from scripts.arxiv_client import ArxivClient
         from scripts.semantic_scholar_client import SemanticScholarClient
@@ -54,6 +57,7 @@ def _real_clients() -> dict:
         "openalex": OpenAlexClient(),
         "semantic_scholar": SemanticScholarClient(),
         "arxiv": ArxivClient(),
+        "doi_authority": DoiAuthorityClient(),
     }
 
 
@@ -68,6 +72,14 @@ def run(argv: list[str] | None = None, *, clients_factory=_real_clients) -> int:
         help="Synthesize ref_slug from each entry's citation_key for DIAGNOSTIC "
              "output (the tool refuses by default; this is not a real prose "
              "join, #332).")
+    parser.add_argument(
+        "--no-cache", action="store_true",
+        help="#541: run fully live, bypassing the persistent verification "
+             "cache. Default: cache-through is ON (rows served/populated at "
+             "~/.cache/ars/verification.db or ARS_VERIFICATION_CACHE_PATH), "
+             "and summaries carry cache_age_days/cache_stale_advisory when "
+             "served from cache. ARS_CACHE_REVALIDATE=1 additionally "
+             "re-verifies stale rows live (cost scales with stale-row count).")
     args = parser.parse_args(argv)
 
     path = Path(args.passport)
@@ -105,8 +117,17 @@ def run(argv: list[str] | None = None, *, clients_factory=_real_clients) -> int:
         "join — do NOT feed it to a consumer that expects prose-joined ref_slugs.",
         file=sys.stderr)
 
+    cache = None
+    if not args.no_cache:
+        try:
+            from verification_cache import VerificationCache
+        except ImportError:  # pragma: no cover - dual-path import
+            from scripts.verification_cache import VerificationCache
+        cache = VerificationCache()
+    revalidate = os.environ.get("ARS_CACHE_REVALIDATE") == "1"
     outcomes = verify_passport(
-        passport, clients=clients_factory(), ref_slug_by_key=ref_slug_by_key)
+        passport, clients=clients_factory(), ref_slug_by_key=ref_slug_by_key,
+        cache=cache, revalidate_stale=revalidate)
     print(json.dumps(outcomes, indent=2))
     return 0
 

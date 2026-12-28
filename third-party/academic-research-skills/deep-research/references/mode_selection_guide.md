@@ -2,7 +2,7 @@
 
 ## Overview
 
-deep-research provides 7 modes suited to different research stages and needs. This guide helps users select the most appropriate mode.
+deep-research provides 8 modes suited to different research stages and needs. This guide helps users select the most appropriate mode.
 
 ---
 
@@ -11,15 +11,18 @@ deep-research provides 7 modes suited to different research stages and needs. Th
 ```
 User Input
     │
+    ├── Evaluating whether a source can be relied on?
+    │   └── Yes ──→ review mode (manuscript review routes to academic-paper-reviewer, even if review mode is named)
+    │
     ├── Have a clear research question?
-    │   ├── Yes ──→ Have a text to review?
-    │   │            ├── Yes ──→ review mode
-    │   │            └── No ───→ Need PRISMA-compliant systematic review / meta-analysis?
+    │   ├── Yes ──→ Need PRISMA-compliant systematic review / meta-analysis?
     │   │                         ├── Yes ──→ systematic-review mode
     │   │                         └── No ───→ Need a complete report?
     │   │                                     ├── Yes ──→ full mode
     │   │                                     └── No ───→ Only need literature?
-    │   │                                                 ├── Yes ──→ lit-review mode
+    │   │                                                 ├── Yes ──→ Need rapid paper comparison?
+    │   │                                                 │            ├── Yes ──→ three-way-scan mode
+    │   │                                                 │            └── No ───→ lit-review mode
     │   │                                                 └── No ───→ quick mode
     │   │
     │   └── No ──→ Want guided thinking?
@@ -79,23 +82,22 @@ User Input
 
 ---
 
-### review mode (Text Review)
+### review mode (Source Evaluation)
 
 | Item | Description |
 |------|------|
-| **Applicable Scenario** | Already have a paper/report/draft that needs professional review and feedback |
-| **Not Applicable** | No text to review yet; need to write research from scratch; need literature search |
-| **Typical Users** | Graduate students who finished a paper and need peer review feedback, self-check before journal submission, peer review |
-| **Expected Output** | Review report with Editorial Verdict (Accept/Revise/Reject), specific revision suggestions, ethics review |
+| **Applicable Scenario** | Evaluate whether a source can be relied on before citing or using it in research |
+| **Not Applicable** | Manuscript review (even when the user names `deep-research` `review` mode — route to `academic-paper-reviewer`); no source to evaluate yet; need to write research from scratch; need literature search |
+| **Typical Users** | Researchers judging whether a source can be relied on before citing or using it |
+| **Expected Output** | Source reliability assessment (editorial rigor verdict, methodological/logical critique, and ethics check) |
 | **Expected Dialogue Rounds** | 0-1 round |
 | **Agents Activated** | 3 (Editor + Devil's Advocate + Ethics) |
 | **Time Required** | Medium, depends on text length |
 
 **Trigger Examples**:
 ```
-"Review this paper"
-"Help me review this paper's methodology"
-"Check this manuscript before submission"
+"Evaluate this paper before citing it"
+"Assess this source"
 ```
 
 ---
@@ -106,7 +108,7 @@ User Input
 |------|------|
 | **Applicable Scenario** | Need systematic literature search and synthesis analysis, but not a complete research report |
 | **Not Applicable** | Need a complete report with original analysis; only need to verify a few facts; need methodology design |
-| **Typical Users** | Graduate students writing the literature review chapter of their thesis, research teams conducting systematic reviews, coursework assignments |
+| **Typical Users** | Graduate students writing the literature review chapter of their thesis, coursework assignments (teams conducting a systematic review use `systematic-review` mode) |
 | **Expected Output** | Annotated bibliography + synthesis analysis (1,500-4,000 words), including thematic classification, evidence matrix, research gaps |
 | **Expected Dialogue Rounds** | 1-2 rounds (confirm search scope) |
 | **Agents Activated** | 3 (Biblio + Verification + Synthesis) |
@@ -116,7 +118,27 @@ User Input
 ```
 "Literature review on SDGs in higher education"
 "Literature review: the evolution of quality assurance in Taiwan's higher education"
-"Systematic review of AI-assisted assessment"
+```
+
+---
+
+### three-way-scan mode (WHY / HOW / WHAT paper comparison)
+
+| Item | Description |
+|------|------|
+| **Applicable Scenario** | Need a disciplined shortlist of papers compared in a stable WHY/HOW/WHAT frame, lighter than a full literature review |
+| **Not Applicable** | Need a complete evidence matrix, thematic synthesis, or PRISMA-like coverage (escalate to `lit-review`; `systematic-review` only when the author chooses it); need to verify specific facts (`fact-check`) |
+| **Typical Users** | Researchers scoping a new area, students triaging a reading list, anyone deciding which papers to read in depth |
+| **Expected Output** | Per-paper WHY/HOW/WHAT shortlist + cross-paper synthesis (common WHY, divergent HOW, strongest WHAT, unresolved gap) (800-2,000 words) |
+| **Expected Dialogue Rounds** | 1-2 rounds (confirm candidate set) |
+| **Agents Activated** | 2 (Biblio + Verification, retrieval + compact extract) |
+| **Time Required** | Low-Medium |
+
+**Trigger Examples**:
+```
+"Compare these papers in WHY/HOW/WHAT format"
+"Quick 3W scan of recent LLM-evaluation papers"
+"Which of these should I read first?"
 ```
 
 ---
@@ -198,7 +220,7 @@ User Input
 | "Help me do a complete literature review" | Complete report (with analysis and conclusions) | `full`, not `lit-review` | lit-review only produces bibliography and synthesis, no original analysis |
 | "Quickly check the situation with X" | Fact-checking | `fact-check`, not `quick` | If only needing to verify specific facts, fact-check is more precise |
 | "I want to research X" / 「我想研究X」(but can't articulate what they want to know) | Research thinking clarification | `socratic`, not `full` | full mode's Phase 1 also offers interaction, but socratic goes deeper |
-| "Help me fix this paper" | Paper revision guidance | `review`, not `full` | Already has text, needs review not research from scratch |
+| "Review this paper" | Standalone manuscript review | `academic-paper-reviewer` (full) | The request is for a paper review |
 | "I need APA-formatted references" | Reference formatting | `lit-review`, not `full` | If only a reference list and formatting is needed, no complete research required |
 | "Help me think of a research topic" / 「幫我想研究題目」 | Research direction exploration | `socratic` | Best suited for users without a clear direction |
 | "Systematic review of X" | PRISMA-compliant review | `systematic-review`, not `lit-review` | lit-review is a narrative survey; systematic-review follows PRISMA protocol with risk of bias and optional meta-analysis |
@@ -215,7 +237,7 @@ User Input
 socratic → full              Continue with complete research after Socratic completion
 socratic → academic-paper    Write paper directly after Socratic completion
 lit-review → full            Want complete analysis after literature review
-lit-review → systematic-review  Need formal PRISMA compliance after initial lit survey
+lit-review → systematic-review  Author chooses a systematic review after initial lit survey
 fact-check → full            Need deeper research after fact-checking
 quick → full                 Worth going deeper after quick research
 review → full                Need to re-research after review
@@ -230,7 +252,7 @@ systematic-review → academic-paper  Write up systematic review as a paper
 | `socratic` | Research Plan Summary | `plan` | Research direction determined, plan paper structure |
 | `lit-review` | Annotated bibliography + synthesis | `full` (literature-based) | Literature review complete, start writing paper |
 | `quick` | Research brief | `plan` (needs expansion) | Preliminary exploration complete, plan full paper |
-| `review` | Review report | Does not map | Review concluded, revise original paper |
+| `review` | Source reliability assessment | Does not map | Assessment concluded, decide whether to rely on the source |
 | `fact-check` | Verification report | Does not map | Fact-checking concluded |
 | `systematic-review` | PRISMA report + forest plots + GRADE table | `full` (systematic review paper) | Systematic review complete, write as a journal article |
 
@@ -239,9 +261,9 @@ systematic-review → academic-paper  Write up systematic review as a paper
 | deep-research `review` mode | academic-paper-reviewer |
 |------------------------------|------------------------|
 | 3 agents (Editor + DA + Ethics) | Dedicated paper review skill |
-| Suitable for quality review of any text | Designed specifically for academic paper review process |
-| Produces Editorial Verdict | Produces structured review comments |
-| Recommended for: initial draft screening, non-academic texts | Recommended for: formal pre-submission review |
+| Suitable for judging whether a source can be relied on | Designed specifically for academic paper review process |
+| Produces source reliability assessment | Produces structured review comments |
+| Recommended for: judging whether a source can be relied on | Recommended for: manuscript review (including when the user names `deep-research` `review` mode) |
 
 ---
 
@@ -291,7 +313,7 @@ Rules for switching between modes mid-research. Not all transitions are safe.
 - **Quality Delta**: Fact-check is binary (true/false/mixed); full mode produces nuanced analysis
 
 ### Transition: lit-review → systematic-review
-- **When**: Literature review reveals the topic warrants formal PRISMA compliance (e.g., for publication in a journal that requires it)
+- **When**: The author chooses a systematic review, for example after the review-form note (`deep-research/SKILL.md` § Review-form note, #921) or because their target journal requires PRISMA compliance. ARS does not start this transition because the topic seems to warrant it
 - **Reusable**: Initial keyword strategy, some identified sources (need re-screening)
 - **Must Redo**: Protocol registration, formal inclusion/exclusion criteria, dual screening, risk of bias assessment, meta-analysis feasibility assessment
 - **Quality Delta**: systematic-review requires protocol, RoB assessment, GRADE; lit-review has none of these

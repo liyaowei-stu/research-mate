@@ -7,28 +7,15 @@ import sys
 import unittest
 from unittest.mock import patch, MagicMock
 
-# Add parent dir to path so we can import the server module
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'mcp-servers', 'minimax-chat'))
+# NB: do NOT `sys.path.insert(0, <minimax-chat dir>)` here. All mcp-servers are
+# named server.py, and a dir on sys.path[0] makes a bare `import server` in any
+# OTHER test module resolve to this server (collection runs every module's
+# top-level code before any test). Tests below use tests._minimax_helpers and
+# subprocess launches, neither of which needs the server dir on sys.path.
 
 
 class TestClampTemperature(unittest.TestCase):
     """Test temperature clamping for MiniMax API constraints."""
-
-    def _import_clamp(self):
-        """Import clamp_temperature from server module."""
-        # We need to mock sys.stdout/stdin before importing to avoid fd issues
-        with patch('sys.stdout'), patch('sys.stdin'):
-            # Force re-import to get fresh module
-            if 'server' in sys.modules:
-                del sys.modules['server']
-            import importlib
-            spec = importlib.util.spec_from_file_location(
-                "minimax_server",
-                os.path.join(os.path.dirname(__file__), '..', 'mcp-servers', 'minimax-chat', 'server.py')
-            )
-            # We can't easily import server.py because it does sys.stdout/stdin manipulation at module level
-            # Instead, test the clamp logic directly
-        pass
 
     def test_clamp_none_returns_none(self):
         """None temperature should return None."""
@@ -374,6 +361,39 @@ class TestCallMinimax(unittest.TestCase):
         url = mock_client.post.call_args[0][0]
         self.assertIn("api.minimax.io", url)
         self.assertNotIn("api.minimax.chat", url)
+
+
+class TestInvalidTemperatureIsAnswered(unittest.TestCase):
+    """A bad temperature must come back as a tool error on the same request id.
+
+    Exercises the real mcp-servers/minimax-chat/server.py (loaded from file under
+    a unique module name, so no bare `import server` collision), not the helper.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        from pathlib import Path
+        path = (Path(__file__).resolve().parent.parent
+                / "mcp-servers" / "minimax-chat" / "server.py")
+        spec = importlib.util.spec_from_file_location("minimax_chat_server", path)
+        cls.server = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.server)
+
+    @patch('httpx.Client')
+    def test_non_numeric_temperature_returns_tool_error(self, mock_client_cls):
+        with patch.object(self.server, "MINIMAX_API_KEY", "test-key"):
+            for bad in ("hot", [], {"t": 1}):
+                response = self.server.handle_request({
+                    "jsonrpc": "2.0", "id": 42, "method": "tools/call",
+                    "params": {"name": "minimax_chat",
+                               "arguments": {"prompt": "hi", "temperature": bad}},
+                })
+                self.assertEqual(response["id"], 42)
+                self.assertTrue(response["result"]["isError"])
+                self.assertIn("Invalid temperature",
+                              response["result"]["content"][0]["text"])
+        mock_client_cls.assert_not_called()
 
 
 class TestModelSupport(unittest.TestCase):

@@ -25,7 +25,7 @@ State file format (queue_state.json):
     {
       "id": "s200_N64_n50K",
       "phase": "distill",
-      "status": "running",  # pending|running|completed|failed_oom|stuck
+      "status": "running",  # pending|running|completed|failed_oom|failed_other|stuck
       "gpu": 3,
       "screen_name": "EQ_s200_N64_n50K",
       "pid": 12345,
@@ -40,6 +40,7 @@ State file format (queue_state.json):
 """
 
 import argparse
+import glob
 import json
 import os
 import re
@@ -119,16 +120,35 @@ def gpu_memory_used():
 def free_gpus(allowed, threshold_mib=DEFAULT_GPU_FREE_THRESHOLD_MIB):
     """Return list of GPU indices with memory.used < threshold."""
     used = gpu_memory_used()
-    return [i for i in allowed if i < len(used) and used[i] < threshold_mib]
+    # Respect manifest order, but offer each physical slot at most once.
+    indices = (i for i in allowed if type(i) is int and 0 <= i < len(used))
+    return [i for i in dict.fromkeys(indices) if used[i] < threshold_mib]
+
+
+def screen_sessions(name):
+    """`PID.name` of every screen session named exactly `name`."""
+    out, _ = run("screen -ls")
+    return re.findall(rf"^\s*(\d+\.{re.escape(name)})\s", out, re.MULTILINE)
 
 
 def screen_exists(name):
-    out, _ = run(f"screen -ls | grep -F '.{name}\\t'")
-    return name in out
+    return bool(screen_sessions(name))
+
+
+class ScreenError(RuntimeError):
+    """A screen could not be identified or cleaned up safely."""
 
 
 def kill_screen(name):
-    run(f"screen -S {name} -X quit", check=False)
+    # A short name is a prefix selector. Only a unique exact PID.name is safe.
+    sessions = screen_sessions(name)
+    if len(sessions) > 1:
+        raise ScreenError(f"Ambiguous screen name {name!r}: {', '.join(sessions)}; preserved all sessions")
+    if sessions:
+        session = sessions[0]
+        _, rc = run(f"screen -S {shlex.quote(session)} -X quit", check=False)
+        if rc != 0 and session in screen_sessions(name):
+            raise ScreenError(f"Could not quit screen {session}")
 
 
 def detect_oom_in_log(log_path):
@@ -147,18 +167,24 @@ def output_exists(path_pattern, cwd):
     if not path_pattern:
         return False
     full = os.path.join(cwd, path_pattern) if not os.path.isabs(path_pattern) else path_pattern
-    out, _ = run(f"ls {shlex.quote(full)} 2>/dev/null | wc -l")
-    try:
-        return int(out.strip()) > 0
-    except ValueError:
-        return False
+    return bool(glob.glob(full))
+
+
+def _normalize_depends_on(value):
+    """A bare string was the shape our own docs showed until 2026-08; without this
+    it would be iterated character by character and the phase never becomes ready."""
+    return [value] if isinstance(value, str) else (value or [])
 
 
 def load_state(state_file, manifest):
     """Load state from disk or initialize from manifest."""
     if Path(state_file).exists():
         with open(state_file) as f:
-            return json.load(f)
+            state = json.load(f)
+        # a state file written before the fix carries the un-normalized shape
+        for phase in state.get("phases", []):
+            phase["depends_on"] = _normalize_depends_on(phase.get("depends_on"))
+        return state
     # Initialize from manifest
     state = {
         "meta": {
@@ -168,7 +194,7 @@ def load_state(state_file, manifest):
         },
         "phases": [
             {"name": p.get("name", f"phase_{i}"),
-             "depends_on": p.get("depends_on", []),
+             "depends_on": _normalize_depends_on(p.get("depends_on")),
              "status": "pending"}
             for i, p in enumerate(manifest.get("phases", []))
         ],
@@ -232,9 +258,10 @@ def launch_job(job, gpu, conda_env, cwd, log_dir, conda_hook):
     """Launch job in a detached screen, return (screen_name, pid)."""
     screen_name = f"EQ_{job['id']}"
     if screen_exists(screen_name):
-        # Shouldn't happen; clean up
         kill_screen(screen_name)
         time.sleep(2)
+        if screen_exists(screen_name):
+            raise ScreenError(f"Screen {screen_name!r} still exists after cleanup; launch refused")
     log_file = os.path.join(log_dir, f"{job['id']}.log")
     cmd = job["cmd"]
     # Substitute GPU placeholder if present
@@ -245,8 +272,10 @@ def launch_job(job, gpu, conda_env, cwd, log_dir, conda_hook):
         f'conda activate {conda_env} && '
         f'CUDA_VISIBLE_DEVICES={gpu} {cmd_with_gpu} 2>&1 | tee {shlex.quote(log_file)}'
     )
-    screen_cmd = f'screen -dmS {screen_name} bash -c {shlex.quote(full)}'
-    run(screen_cmd)
+    screen_cmd = f'screen -dmS {shlex.quote(screen_name)} bash -c {shlex.quote(full)}'
+    _, rc = run(screen_cmd)
+    if rc:
+        raise ScreenError(f"Could not start screen {screen_name!r} (exit {rc})")
     time.sleep(2)
     # Get pid (find python process for this CUDA_VISIBLE_DEVICES)
     pid_out, _ = run(
@@ -275,17 +304,14 @@ def job_status_check(job, log_dir, cwd):
             _, rc = run(f"kill -0 {job['pid']} 2>/dev/null")
             if rc == 0:
                 return "running", None
-            # Python died but screen alive → stale
+            # Python died but the screen lingers → stale; step() kills the screen.
+            return "failed_other", "Process exited without expected output (stale screen)"
         else:
             # No pid known; trust screen for now
             return "running", None
 
-    # 4. Screen gone, no output → failed_other
-    if not screen_name or not screen_exists(screen_name):
-        return "failed_other", "Screen exited without expected output"
-
-    # Default: running
-    return "running", None
+    # 4. Screen gone (or never recorded), no output → failed_other
+    return "failed_other", "Screen exited without expected output"
 
 
 def pending_jobs_in_active_phases(state, manifest):
@@ -317,28 +343,26 @@ def step(manifest, state, state_file, log_dir):
         if job["status"] != "running":
             continue
         new_status, err = job_status_check(job, log_dir, cwd)
-        if new_status == "completed":
-            job["status"] = "completed"
-            job["completed"] = now()
-            # Clean up screen
-            if job["screen_name"]:
-                kill_screen(job["screen_name"])
-        elif new_status == "failed_oom":
-            job["status"] = "failed_oom"
+        if new_status in ("completed", "failed_oom", "failed_other"):
+            # Cleanup must succeed before recording completion or allowing a retry.
+            try:
+                if job["screen_name"]:
+                    kill_screen(job["screen_name"])
+            except ScreenError as exc:
+                job["status"] = "stuck"
+                job["error"] = str(exc)
+                job["completed"] = now()
+                continue
+            job["status"] = new_status
             job["error"] = err
             job["completed"] = now()
-            if job["screen_name"]:
-                kill_screen(job["screen_name"])
-        elif new_status == "failed_other":
-            job["status"] = "failed_other"
-            job["error"] = err
-            job["completed"] = now()
-            if job["screen_name"]:
-                kill_screen(job["screen_name"])
 
-    # 2. Retry OOM jobs that have waited long enough
+    # 2. Park non-OOM failures as terminal, retry OOM jobs that have waited long enough
     current_time = time.time()
     for job in state["jobs"]:
+        if job["status"] == "failed_other":
+            job["status"] = "stuck"   # no retry path exists for non-OOM failures
+            continue
         if job["status"] != "failed_oom":
             continue
         if job["attempts"] >= max_oom_attempts:
@@ -352,25 +376,41 @@ def step(manifest, state, state_file, log_dir):
                 job["status"] = "pending"  # Requeue
 
     # 3. Launch new jobs up to max_parallel
-    running = [j for j in state["jobs"] if j["status"] == "running"]
     pending = pending_jobs_in_active_phases(state, manifest)
     free = free_gpus(allowed_gpus, gpu_free_threshold)
-    # Exclude GPUs already assigned to running jobs
-    taken = {j["gpu"] for j in running if j.get("gpu") is not None}
+    reserved = [j for j in state["jobs"] if j["status"] == "running"]
+    if pending and free:
+        # A cleanup failure is terminal for dependencies, but its surviving
+        # screen still owns a GPU and counts toward max_parallel on restart.
+        reserved.extend(
+            j for j in state["jobs"]
+            if j["status"] == "stuck" and j.get("gpu") is not None
+            and j.get("screen_name") and screen_exists(j["screen_name"])
+        )
+    taken = {j["gpu"] for j in reserved if j.get("gpu") is not None}
     free = [g for g in free if g not in taken]
 
-    slots = min(max_parallel - len(running), len(free), len(pending))
+    slots = min(max_parallel - len(reserved), len(free), len(pending))
     for i in range(slots):
         job = pending[i]
         gpu = free[i]
-        screen_name, pid = launch_job(job, gpu, conda_env, cwd, log_dir, conda_hook)
+        try:
+            screen_name, pid = launch_job(job, gpu, conda_env, cwd, log_dir, conda_hook)
+        except ScreenError as exc:
+            job["status"] = "stuck"
+            job["error"] = str(exc)
+            continue
         job["status"] = "running"
         job["gpu"] = gpu
         job["screen_name"] = screen_name
         job["pid"] = pid
         job["attempts"] += 1
         job["started"] = now()
+        job["completed"] = None
         job["error"] = None
+        # If the next launch is interrupted, a restart must poll this screen
+        # instead of treating it as stale and starting the job a second time.
+        save_state(state, state_file)
 
     # 4. Update phase status
     for phase in state["phases"]:

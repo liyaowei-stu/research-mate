@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 import urllib.error
+import urllib.parse
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -166,6 +167,38 @@ def test_search_raises_after_three_rate_exceeded_bodies(monkeypatch):
     assert calls["n"] == 3
 
 
+def test_search_retries_on_http_406_then_succeeds(monkeypatch):
+    """export.arxiv.org returns 406 intermittently; it must not be permanent."""
+    mod = load_module()
+    err_406 = urllib.error.HTTPError(
+        url="http://example/", code=406, msg="Not Acceptable",
+        hdrs=None, fp=BytesIO(b""),
+    )
+    calls = _patch_urlopen(monkeypatch, mod, [err_406, VALID_XML])
+    monkeypatch.setattr(mod, "_curl_get", lambda url, headers, timeout: None)  # curl unavailable
+
+    results = mod.search("2509.14933", max_results=1)
+
+    assert calls["n"] == 2
+    assert results[0]["title"] == "Test Paper"
+
+
+def test_search_406_is_rescued_through_curl(monkeypatch):
+    """urllib refused with 406, curl gets the feed: one urllib call, no retry wait."""
+    mod = load_module()
+    err_406 = urllib.error.HTTPError(
+        url="http://example/", code=406, msg="Not Acceptable",
+        hdrs=None, fp=BytesIO(b""),
+    )
+    calls = _patch_urlopen(monkeypatch, mod, [err_406])
+    monkeypatch.setattr(mod, "_curl_get", lambda url, headers, timeout: VALID_XML)
+
+    results = mod.search("2509.14933", max_results=1)
+
+    assert calls["n"] == 1
+    assert results[0]["title"] == "Test Paper"
+
+
 def test_search_non_429_http_error_does_not_retry(monkeypatch):
     mod = load_module()
     err_500 = urllib.error.HTTPError(
@@ -220,6 +253,30 @@ def test_user_agent_no_contact_when_env_unset(monkeypatch):
 _FAKE_PDF = b"%PDF-1.4\n" + b"x" * 20_000  # > _MIN_PDF_BYTES
 
 
+def test_download_rejects_large_non_pdf_response(monkeypatch, tmp_path):
+    mod = load_module()
+    html_error = b"<!doctype html><title>Service unavailable</title>" + b"x" * 20_000
+    _patch_urlopen(monkeypatch, mod, [html_error])
+
+    with pytest.raises(ValueError, match="not a PDF"):
+        mod.download("2509.14933", output_dir=str(tmp_path))
+
+    assert not (tmp_path / "2509.14933.pdf").exists()
+
+
+def test_download_rejects_cached_non_pdf_response(tmp_path):
+    mod = load_module()
+    cached = tmp_path / "2509.14933.pdf"
+    html_error = b"<!doctype html><title>Service unavailable</title>" + b"x" * 20_000
+    cached.write_bytes(html_error)
+
+    with pytest.raises(ValueError, match="not a PDF"):
+        mod.download("2509.14933", output_dir=str(tmp_path))
+
+    # The poisoned entry is evicted so the next call re-downloads.
+    assert not cached.exists()
+
+
 def test_download_retries_on_429_then_succeeds(monkeypatch, tmp_path):
     mod = load_module()
     calls = _patch_urlopen(monkeypatch, mod, [_http_error_429(), _FAKE_PDF])
@@ -240,3 +297,66 @@ def test_download_raises_after_three_429s(monkeypatch, tmp_path):
     with pytest.raises(urllib.error.HTTPError):
         mod.download("2509.14933", output_dir=str(tmp_path))
     assert calls["n"] == 3
+
+
+@pytest.mark.parametrize("paper", ["2509.14933", "cs/0601001"])
+def test_pinned_downloads_use_separate_urls_and_cache_entries(monkeypatch, tmp_path, paper):
+    mod = load_module()
+    first, second = _FAKE_PDF + b"one", _FAKE_PDF + b"two"
+    seen = _capture_urlopen(monkeypatch, mod, [first, second])
+    stem = paper.replace("/", "_")
+    latest = tmp_path / f"{stem}.pdf"
+    latest.write_bytes(_FAKE_PDF)
+
+    one = mod.download(f"{paper}v1", str(tmp_path))
+    two = mod.download(f"{paper}v2", str(tmp_path))
+    repeat = mod.download(f"{paper}v1", str(tmp_path))
+    assert [req.full_url for req in seen["requests"]] == [
+        f"https://arxiv.org/pdf/{paper}v1.pdf",
+        f"https://arxiv.org/pdf/{paper}v2.pdf",
+    ]
+    assert latest.read_bytes() == _FAKE_PDF
+    assert Path(one["path"]).read_bytes() == first
+    assert Path(two["path"]).read_bytes() == second
+    assert repeat["skipped"] and repeat["path"] == one["path"]
+    assert mod.download(paper, str(tmp_path))["path"] == str(latest)
+
+
+@pytest.mark.parametrize("query", [
+    "2509.14933v1", "id:2509.14933v1", "https://arxiv.org/abs/2509.14933v1",
+])
+def test_pinned_lookup_preserves_revision_in_query_and_links(monkeypatch, query):
+    mod = load_module()
+    seen = _capture_urlopen(monkeypatch, mod, [VALID_XML])
+    result, = mod.search(query)
+    params = urllib.parse.parse_qs(urllib.parse.urlsplit(seen["requests"][0].full_url).query)
+    assert params == {"id_list": ["2509.14933v1"]}
+    assert result["id"] == "2509.14933v1"
+    assert result["pdf_url"].endswith("/2509.14933v1.pdf")
+    assert result["abs_url"].endswith("/2509.14933v1")
+
+
+def test_legacy_category_containing_v_is_not_a_version(monkeypatch, tmp_path):
+    mod = load_module()
+    paper = "solv-int/9701001"
+    seen = _capture_urlopen(monkeypatch, mod, [_FAKE_PDF])
+    result = mod.download(paper, str(tmp_path))
+    assert result["id"] == paper
+    assert Path(result["path"]).name == "solv-int_9701001.pdf"
+    assert seen["requests"][0].full_url == f"https://arxiv.org/pdf/{paper}.pdf"
+
+
+@pytest.mark.parametrize("query", ["2509.14933", "attention models v2"])
+def test_unpinned_lookup_still_returns_canonical_links(monkeypatch, query):
+    mod = load_module()
+    _patch_urlopen(monkeypatch, mod, [VALID_XML])
+    result, = mod.search(query)
+    assert result["id"] == "2509.14933"
+    assert result["pdf_url"].endswith("/2509.14933.pdf")
+
+
+def test_pinned_lookup_refuses_a_different_revision(monkeypatch):
+    mod = load_module()
+    _patch_urlopen(monkeypatch, mod, [VALID_XML])
+    with pytest.raises(RuntimeError, match="2509.14933v2.*2509.14933v1"):
+        mod.search("id:2509.14933v2")

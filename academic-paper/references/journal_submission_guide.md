@@ -29,7 +29,7 @@ Used by `formatter_agent` and `intake_agent`.
 | Cover letter | ✓ | Addressed to Editor-in-Chief |
 | Title page | ✓ | Title, authors, affiliations, corresponding author |
 | Abstract | ✓ | Check word limit (often 150-250) |
-| Keywords | ✓ | Usually 4-7 |
+| Keywords | ✓ | Usually 5-7 |
 | Main text | ✓ | Following journal structure |
 | References | ✓ | In journal's required format |
 | Tables | Often | Separate files or embedded |
@@ -73,10 +73,10 @@ Used by `formatter_agent` and `intake_agent`.
 |---------|--------|---------------|---------------|
 | Review of Educational Research | Very High | APA | 15,000-20,000 |
 | Educational Researcher | High | APA | 5,000-8,000 |
-| American Educational Research Journal | High | APA | 8,000-12,000 |
-| British Educational Research Journal | High | APA | 6,000-8,000 |
-| Teaching and Teacher Education | High | APA | 6,000-8,000 |
-| Computers & Education | High | APA | 6,000-10,000 |
+| American Educational Research Journal | High | APA | Max 50 double-spaced pages, references included |
+| British Educational Research Journal | High | APA | 5,000-8,000, references excluded |
+| Teaching and Teacher Education | High | APA | 5,000-9,000, references excluded |
+| Computers & Education | High | APA | Max 8,000, references and appendices excluded |
 
 ### Taiwan HEI Journals (TSSCI)
 
